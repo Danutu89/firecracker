@@ -306,13 +306,18 @@ def check_arriving(vm, guest, drive, name):
 
 
 def check_connections(vm, count):
-    """More vsock connections at once than upstream takes."""
-    connections = [vm.guest() for _ in range(count)]
-    for guest in connections[:: max(1, count // 16)] + connections[-1:]:
-        equal(guest("ping x"), "1")
-    equal(vm.guest()("connections"), str(count + 2))
-    for guest in connections:
-        guest.close()
+    """More vsock connections at once than upstream takes, and again after all of them closed."""
+    for _ in range(3):
+        connections = [vm.guest() for _ in range(count)]
+        for guest in connections[:: max(1, count // 16)] + connections[-1:]:
+            equal(guest("ping x"), "1")
+        # With the first one, and the one that asks.
+        last = vm.guest()
+        vm.wait(lambda: last("connections") == str(count + 2))
+        for guest in connections:
+            guest.close()
+        vm.wait(lambda: last("connections") == "2")
+        last.close()
 
 
 def check_everything(options):

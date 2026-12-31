@@ -22,6 +22,11 @@
 
 #define MAX_CONNECTIONS 4096
 #define PORT 5000
+// The kernel refuses a connection when this many wait to be accepted, and the host may well be
+// faster than the loop below.
+#ifndef BACKLOG
+#define BACKLOG MAX_CONNECTIONS
+#endif
 
 static struct pollfd fds[MAX_CONNECTIONS + 1];
 static unsigned int pings[MAX_CONNECTIONS + 1];
@@ -130,7 +135,7 @@ int main(void) {
 
     fds[0].fd = socket(AF_VSOCK, SOCK_STREAM, 0);
     fds[0].events = POLLIN;
-    if (bind(fds[0].fd, (struct sockaddr *)&address, sizeof(address)) || listen(fds[0].fd, 128))
+    if (bind(fds[0].fd, (struct sockaddr *)&address, sizeof(address)) || listen(fds[0].fd, BACKLOG))
         perror("vsock");
 
     for (;;) {
