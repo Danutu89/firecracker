@@ -2073,6 +2073,14 @@ definitions:
     required:
       - snapshot_path
     properties:
+      keep_vsock_connections:
+        type: boolean
+        default: false
+        description:
+          Whether the vsock connections of this microVM survive the snapshot.
+          By default the guest is told that they are gone, here as well as in
+          a microVM restored from the snapshot. If true, only a restored
+          microVM is told, when it is first resumed.
       mem_file_path:
         type: string
         description:

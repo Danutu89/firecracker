@@ -32,7 +32,9 @@ pub struct VsockFrontendState {
     /// Whether a `TRANSPORT_RESET_EVENT` published to the guest's event queue
     /// is still awaiting the driver's acknowledgment. RX delivery stays gated
     /// until the guest acks, so a restored device must resume with the same
-    /// gate state the source device had.
+    /// gate state the source device had. If it is false for an activated device,
+    /// the snapshot was taken with `keep_vsock_connections`, and the restored
+    /// device sends the event itself before the guest runs.
     pub pending_event_ack: bool,
 }
 
@@ -121,6 +123,9 @@ where
         vsock.avail_features = state.virtio_state.avail_features;
         vsock.device_state = DeviceState::Inactive;
         vsock.pending_event_ack = state.pending_event_ack;
+        // An active device is saved with a reset event outstanding, unless the snapshot was to keep
+        // the connections of the microVM it was taken from. This microVM does not have them.
+        vsock.reset_on_kick = state.virtio_state.activated && !state.pending_event_ack;
         Ok(vsock)
     }
 }
@@ -170,6 +175,26 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_eq!(restored.pending_event_ack, armed);
+        }
+    }
+
+    #[test]
+    fn test_restore_of_kept_connections_resets_them() {
+        // Only an active device without an outstanding reset has to send one.
+        let ctx = TestContext::new();
+        for (activated, pending) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut state = ctx.device.save();
+            state.virtio_state.activated = activated;
+            state.pending_event_ack = pending;
+            let restored = Vsock::restore(
+                VsockConstructorArgs {
+                    mem: ctx.mem.clone(),
+                    backend: TestBackend::new(),
+                },
+                &state,
+            )
+            .unwrap();
+            assert_eq!(restored.reset_on_kick, activated && !pending);
         }
     }
 

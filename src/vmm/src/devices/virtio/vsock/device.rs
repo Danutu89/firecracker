@@ -81,6 +81,12 @@ pub struct Vsock<B> {
 
     /// Gates RX delivery while a TRANSPORT_RESET is awaiting guest ack.
     pub(crate) pending_event_ack: bool,
+    /// Set for the next [`VirtioDevice::prepare_save`]: the snapshot is not to cost the running
+    /// guest its connections, so the guest that is restored from it has to be told about them.
+    pub(crate) keep_connections: bool,
+    /// Set on a device restored from such a snapshot, until its first kick: the guest still
+    /// believes in the connections of the microVM that was saved.
+    pub(crate) reset_on_kick: bool,
     pub(crate) metrics: Arc<VsockDeviceMetrics>,
 }
 
@@ -114,6 +120,8 @@ where
             rx_packet: VsockPacketRx::new()?,
             tx_packet: VsockPacketTx::default(),
             pending_event_ack: false,
+            keep_connections: false,
+            reset_on_kick: false,
             metrics,
         })
     }
@@ -257,6 +265,14 @@ where
         queue.advance_used_ring_idx();
 
         Ok(have_used && queue.prepare_kick())
+    }
+
+    /// Tell the guest that its connections are gone, and log a failure to do so.
+    fn reset_connections(&mut self) {
+        self.reset_on_kick = false;
+        self.send_transport_reset_event().unwrap_or_else(|err| {
+            error!("Failed to send reset transport event: {:?}", err);
+        });
     }
 
     // Send TRANSPORT_RESET_EVENT to driver. According to specs, the driver shuts down established
@@ -429,6 +445,7 @@ where
         self.rx_packet.clear();
         self.tx_packet.clear();
         self.pending_event_ack = false;
+        self.reset_on_kick = false;
         true
     }
 
@@ -444,6 +461,12 @@ where
 
     fn kick(&mut self) {
         if self.is_activated() {
+            // The snapshot was taken with `keep_vsock_connections`, so its guest memory has no
+            // reset event. Send it now, before the vCPUs of this restored microVM first run.
+            if self.reset_on_kick {
+                self.reset_connections();
+            }
+
             // Vsock has a complicated protocol that isn't resilient to any packet loss,
             // so for Vsock we don't support connection persistence through snapshot. Any
             // in-flight packets or events are simply lost and Vsock is restored 'empty'.
@@ -488,10 +511,9 @@ where
     fn prepare_save(&mut self) {
         // Send Transport event to reset connections if device
         // is activated.
-        if self.is_activated() {
-            self.send_transport_reset_event().unwrap_or_else(|err| {
-                error!("Failed to send reset transport event: {:?}", err);
-            });
+        let keep_connections = std::mem::take(&mut self.keep_connections);
+        if self.is_activated() && !keep_connections {
+            self.reset_connections();
         }
     }
 }
@@ -729,6 +751,54 @@ mod tests {
         ctx.device.prepare_save();
 
         assert!(ctx.device.pending_event_ack);
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
+    }
+
+    #[test]
+    fn test_prepare_save_keeps_connections_once() {
+        // With `keep_connections` the guest that goes on running sees nothing of the snapshot:
+        // no event, no RX gate, and RX still flows after the resume.
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_event_handler_context();
+        ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
+        publish_evq_descriptor(&mut ctx);
+
+        ctx.device.keep_connections = true;
+        ctx.device.prepare_save();
+        ctx.device.kick();
+
+        assert!(!ctx.device.pending_event_ack);
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 0);
+        ctx.device.backend.set_pending_rx(true);
+        assert!(ctx.device.process_rx().unwrap());
+
+        // It counts for one snapshot.
+        ctx.device.prepare_save();
+        assert!(ctx.device.pending_event_ack);
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
+    }
+
+    #[test]
+    fn test_reset_on_kick_is_sent_once() {
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_event_handler_context();
+        ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
+        publish_evq_descriptor(&mut ctx);
+
+        ctx.device.reset_on_kick = true;
+        ctx.device.kick();
+        assert!(ctx.device.pending_event_ack);
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
+        assert_eq!(
+            test_ctx
+                .mem
+                .read_obj::<u32>(GuestAddress(EVQ_PAYLOAD_GUEST_ADDR))
+                .unwrap(),
+            VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
+        );
+
+        // A later pause and resume sends nothing.
+        ctx.device.kick();
         assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
     }
 

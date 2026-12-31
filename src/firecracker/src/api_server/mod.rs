@@ -281,6 +281,7 @@ mod tests {
                 mem_file_path: Some(PathBuf::new()),
                 mem_map_path: None,
                 sync_snapshot_files: true,
+                keep_vsock_connections: false,
             })),
             start_time,
         );
@@ -296,6 +297,7 @@ mod tests {
                 mem_file_path: Some(PathBuf::new()),
                 mem_map_path: None,
                 sync_snapshot_files: true,
+                keep_vsock_connections: false,
             })),
             start_time,
         );

@@ -62,6 +62,11 @@ pub struct CreateSnapshotParams {
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
     pub sync_snapshot_files: bool,
+    /// Whether the vsock connections of this microVM survive the snapshot. By default the guest is
+    /// told that they are gone, here as well as in a microVM restored from the snapshot. With this
+    /// only a restored microVM is told, when it is first resumed.
+    #[serde(default)]
+    pub keep_vsock_connections: bool,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].

@@ -318,6 +318,7 @@ fn verify_create_snapshot(
         mem_file_path: Some(memory_file.as_path().to_path_buf()),
         mem_map_path: None,
         sync_snapshot_files: true,
+        keep_vsock_connections: false,
     };
 
     controller
@@ -505,6 +506,7 @@ fn snapshot_paused_microvm(
                 mem_file_path: Some(memory_file.as_path().to_path_buf()),
                 mem_map_path: None,
                 sync_snapshot_files: true,
+                keep_vsock_connections: false,
             }),
             event_manager,
         )

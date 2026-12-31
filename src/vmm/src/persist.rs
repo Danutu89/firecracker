@@ -29,6 +29,7 @@ use crate::device_manager::{DevicePersistError, DevicesState};
 // serialised virtio transport variant.
 pub use crate::device_manager::VirtioDevicesState;
 use crate::devices::virtio::block::persist::BlockState;
+use crate::devices::virtio::vsock::{VSOCK_DEV_ID, Vsock, VsockUnixBackend};
 use crate::logger::{info, warn};
 use crate::mem_backend::{Handshake, HandshakeError};
 use crate::resources::VmResources;
@@ -159,6 +160,15 @@ pub fn create_snapshot(
         .map_err(CreateSnapshotError::MicrovmState)?;
     if params.mem_file_path.is_some() == params.mem_map_path.is_some() {
         return Err(CreateSnapshotError::MemoryPaths);
+    }
+
+    if params.keep_vsock_connections {
+        // Without a vsock device there is nothing to keep.
+        let _ = vmm
+            .device_manager
+            .with_virtio_device(VSOCK_DEV_ID, |vsock: &mut Vsock<VsockUnixBackend>| {
+                vsock.keep_connections = true
+            });
     }
 
     let microvm_state = vmm
@@ -1070,6 +1080,7 @@ mod tests {
             mem_file_path: Some(mem_file.as_path().to_path_buf()),
             mem_map_path: None,
             sync_snapshot_files: false,
+            keep_vsock_connections: false,
         };
         let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
             matches!(
@@ -1110,6 +1121,7 @@ mod tests {
             mem_file_path: memory.map(path),
             mem_map_path: map.map(path),
             sync_snapshot_files: true,
+            keep_vsock_connections: false,
         };
         for (memory, map) in [(None, None), (Some("memory"), Some("map"))] {
             assert!(matches!(

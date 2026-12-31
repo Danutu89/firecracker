@@ -768,6 +768,18 @@ is updated to reflect the current `guest_cid`. More details about this event can
 be found in the official Virtio document
 [here](https://docs.oasis-open.org/virtio/virtio/v1.1/csprd01/virtio-v1.1-csprd01.html#x1-4080006).
 
+### Keeping the connections of the microVM that is saved
+
+By default the event also reaches the microVM that the snapshot is taken from:
+when it is resumed, its connections are gone as well. With
+`"keep_vsock_connections": true` in `PUT /snapshot/create` that microVM is not
+told anything, and its connections and their Unix sockets go on where they were
+paused. A microVM restored from the snapshot does not have them, so Firecracker
+sends it the event when it is first resumed.
+
+The event is then not in the saved guest memory, and only a Firecracker with
+this option knows to send it. Restore such a snapshot with the same build.
+
 ## VMGenID device limitation
 
 During snashot resume, Firecracker updates the 16-byte generation ID of the
