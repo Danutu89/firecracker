@@ -315,7 +315,8 @@ fn verify_create_snapshot(
     let snapshot_params = CreateSnapshotParams {
         snapshot_type,
         snapshot_path: snapshot_file.as_path().to_path_buf(),
-        mem_file_path: memory_file.as_path().to_path_buf(),
+        mem_file_path: Some(memory_file.as_path().to_path_buf()),
+        mem_map_path: None,
         sync_snapshot_files: true,
     };
 
@@ -501,7 +502,8 @@ fn snapshot_paused_microvm(
             VmmAction::CreateSnapshot(CreateSnapshotParams {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: snapshot_file.as_path().to_path_buf(),
-                mem_file_path: memory_file.as_path().to_path_buf(),
+                mem_file_path: Some(memory_file.as_path().to_path_buf()),
+                mem_map_path: None,
                 sync_snapshot_files: true,
             }),
             event_manager,
