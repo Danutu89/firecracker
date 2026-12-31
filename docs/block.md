@@ -160,6 +160,11 @@ Discard is disabled by default and is available only for writable drives that
 use the `Sync` IO engine. See [block-discard.md](api_requests/block-discard.md)
 for configuration details and backend behavior.
 
+### Files That Are Still Arriving
+
+A drive can be used while another process still downloads its file. See
+[block-arriving.md](api_requests/block-arriving.md).
+
 ### Rate Limiting
 
 The optional `rate_limiter` field caps IO bandwidth and/or request rate:
