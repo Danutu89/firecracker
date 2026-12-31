@@ -69,7 +69,11 @@ PORT\\n", where `PORT` is the vsock port number assigned to the host end. If no
 one is listening, Firecracker will terminate the host connection.
 
 Firecracker limits the combined number of vsock connections and host sockets
-waiting for a connect command to 1023. At this limit, a new connection from
+waiting for a connect command. The limit follows from the number of files that
+the process may open (`RLIMIT_NOFILE`) when it starts: that number less 1025,
+which stay with the rest of the VMM, but at least 1023 and at most 16384. The
+jailer's default of 2048 open files gives 1023. For the full 16384, start the
+jailer with `--resource-limit no-file=17409`. At this limit, a new connection from
 either the host or the guest closes the oldest host socket still waiting for a
 connect command to make room. If every slot is held by an established
 connection, the new connection is rejected.

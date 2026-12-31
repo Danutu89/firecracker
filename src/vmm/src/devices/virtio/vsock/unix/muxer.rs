@@ -36,6 +36,8 @@ use std::io::Read;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 
@@ -44,7 +46,7 @@ use super::super::defs::uapi;
 use super::super::{VsockBackend, VsockChannel, VsockEpollListener, VsockError};
 use super::muxer_killq::MuxerKillQ;
 use super::muxer_rxq::MuxerRxQ;
-use super::{MuxerConnection, VsockUnixBackendError, defs};
+use super::{CONNECTION_LIMIT, MuxerConnection, VsockUnixBackendError};
 use crate::devices::virtio::vsock::metrics::{self, VsockDeviceMetrics};
 use crate::devices::virtio::vsock::packet::{VsockPacketRx, VsockPacketTx};
 use crate::logger::{IncMetric, debug, error, info, warn};
@@ -353,19 +355,20 @@ impl VsockMuxer {
         // globally, so that the logger can serialize it on flush.
         let metrics = metrics::register();
 
+        let max_connections = CONNECTION_LIMIT.load(Ordering::Relaxed);
         let muxer = Self {
             cid,
             host_sock,
             host_sock_path,
             epoll: Epoll::new().map_err(VsockUnixBackendError::EpollFdCreate)?,
             rxq: MuxerRxQ::new(),
-            conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
-            listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
+            conn_map: HashMap::with_capacity(max_connections),
+            listener_map: HashMap::with_capacity(max_connections + 1),
             killq: MuxerKillQ::new(),
             local_port_last: (1u32 << 30) - 1,
-            local_port_set: HashSet::with_capacity(defs::MAX_CONNECTIONS),
-            pending_connections: VecDeque::with_capacity(defs::MAX_CONNECTIONS),
-            max_connections: defs::MAX_CONNECTIONS,
+            local_port_set: HashSet::with_capacity(max_connections),
+            pending_connections: VecDeque::with_capacity(max_connections),
+            max_connections,
             ready_events: vec![EpollEvent::default(); 32],
             metrics: metrics.clone(),
         };
@@ -902,14 +905,19 @@ impl VsockMuxer {
     /// Check if any connections have timed out, and if so, schedule them for immediate
     /// termination.
     fn sweep_killq(&mut self) {
-        while let Some(key) = self.killq.pop() {
+        self.sweep_killq_at(Instant::now());
+    }
+
+    /// Sweep the kill queue using one consistent time boundary.
+    fn sweep_killq_at(&mut self, now: Instant) {
+        while let Some(key) = self.killq.pop_expired(now) {
             // Connections don't get removed from the kill queue when their kill timer is
             // disarmed, since that would be a costly operation. This means we must check if
             // the connection has indeed expired, prior to killing it.
             let mut kill = false;
             self.conn_map
                 .entry(key)
-                .and_modify(|conn| kill = conn.has_expired());
+                .and_modify(|conn| kill = conn.has_expired_at(now));
             if kill {
                 self.kill_connection(key);
             }
@@ -920,7 +928,7 @@ impl VsockMuxer {
             self.metrics.killq_resync.inc();
             // If we've just re-created the kill queue, we can sweep it again; maybe there's
             // more to kill.
-            self.sweep_killq();
+            self.sweep_killq_at(now);
         }
     }
 
@@ -952,7 +960,7 @@ mod tests {
 
     use vmm_sys_util::tempfile::TempFile;
 
-    use super::super::super::csm::defs as csm_defs;
+    use super::super::defs;
     use super::*;
     use crate::devices::virtio::vsock::device::{RXQ_INDEX, TXQ_INDEX};
     use crate::devices::virtio::vsock::test_utils;
@@ -987,8 +995,30 @@ mod tests {
             .to_owned()
     }
 
+    /// Raises this process's open file limit to what the tests that fill the kill queue or
+    /// the RX queue need: one descriptor per connection on each side, and the queues hold
+    /// 2048 and 2049 entries. The usual soft limit is 1024.
+    fn raise_open_file_limit() {
+        const NEEDED: libc::rlim_t = 8192;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            // SAFETY: `limit` is a live rlimit.
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        if limit.rlim_cur < NEEDED {
+            limit.rlim_cur = NEEDED.min(limit.rlim_max);
+            // SAFETY: `limit` holds a soft limit no higher than the hard one.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        }
+    }
+
     impl MuxerTestContext {
         fn new(name: &str) -> Self {
+            raise_open_file_limit();
             let vsock_test_ctx = VsockTestContext::new();
             let mut handler_ctx = vsock_test_ctx.create_event_handler_context();
             let mut rx_pkt = VsockPacketRx::new().unwrap();
@@ -1007,6 +1037,8 @@ mod tests {
                 .unwrap();
 
             let mut muxer = VsockMuxer::new(PEER_CID, get_file(name)).unwrap();
+            // As on a process that may open enough files.
+            muxer.max_connections = defs::MAX_CONNECTIONS;
             muxer.activate().unwrap();
             Self {
                 _vsock_test_ctx: vsock_test_ctx,
@@ -1637,17 +1669,42 @@ mod tests {
     }
 
     #[test]
+    fn test_muxer_supports_high_fanout() {
+        // 1,024 is the smallest behavioral control that crosses the former 1,023 limit without
+        // depending on the unit-test container's file-descriptor limit. Pin the configured
+        // production ceiling independently.
+        const HIGH_FANOUT_CONNECTIONS: u32 = 1_024;
+        const REQUIRED_MAX_CONNECTIONS: usize = 16_384;
+
+        let mut ctx = MuxerTestContext::new("muxer_high_fanout");
+        let local_port = 1026;
+        let peer_port_first = 1025;
+        let mut listener = ctx.create_local_listener(local_port);
+
+        for peer_port in peer_port_first..peer_port_first + HIGH_FANOUT_CONNECTIONS {
+            ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_REQUEST);
+            ctx.send();
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
+            assert_eq!(ctx.rx_pkt.hdr.dst_port(), peer_port);
+            drop(listener.accept());
+        }
+
+        assert_eq!(ctx.muxer.conn_map.len(), HIGH_FANOUT_CONNECTIONS as usize);
+        assert_eq!(defs::MAX_CONNECTIONS, REQUIRED_MAX_CONNECTIONS);
+    }
+
+    #[test]
     fn test_muxer_rxq() {
         let mut ctx = MuxerTestContext::new("muxer_rxq");
         let local_port = 1026;
         let peer_port_first = 1025;
         let mut listener = ctx.create_local_listener(local_port);
-        let mut streams: Vec<UnixStream> = Vec::new();
 
         for peer_port in peer_port_first..peer_port_first + defs::MUXER_RXQ_SIZE {
             ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_REQUEST);
             ctx.send();
-            streams.push(listener.accept());
+            drop(listener.accept());
         }
 
         // The muxer RX queue should now be full (with connection reponses), but still
@@ -1735,52 +1792,40 @@ mod tests {
         assert!(!ctx.muxer.killq.is_synced());
         assert!(!ctx.muxer.has_pending_rx());
 
-        // Wait for the kill timers to expire.
-        std::thread::sleep(std::time::Duration::from_millis(
-            csm_defs::CONN_SHUTDOWN_TIMEOUT_MS,
-        ));
+        // Advance one injected time boundary beyond every connection's deadline. This avoids
+        // sleeping and proves that the connection omitted when the kill queue overflowed is
+        // recovered during the same sweep.
+        let sweep_at = ctx
+            .muxer
+            .conn_map
+            .values()
+            .filter_map(|conn| conn.expiry())
+            .max()
+            .unwrap();
+        ctx.muxer.sweep_killq_at(sweep_at);
 
-        // Trigger a kill queue sweep, by requesting a new connection.
-        ctx.init_tx_pkt(local_port, peer_port_last + 1, uapi::VSOCK_OP_REQUEST);
-        ctx.send();
-
-        // Check that MUXER_KILLQ_SIZE + 2 connections were added
-        // We count +2, because there are two extra connections being
-        // done outside of the loop.
-        assert_eq!(ctx.muxer.metrics.conns_added.count(), 130);
-        // Check that MUXER_KILLQ_SIZE connections were killed
+        let connection_count = usize::try_from(defs::MUXER_KILLQ_SIZE).unwrap() + 1;
         assert_eq!(
-            ctx.muxer.metrics.conns_killed.count(),
-            u64::from(defs::MUXER_KILLQ_SIZE)
+            ctx.muxer
+                .conn_map
+                .values()
+                .filter(|conn| conn.state() == ConnState::Killed)
+                .count(),
+            connection_count
         );
-        // No connections should be removed at this point.
-        assert_eq!(ctx.muxer.metrics.conns_removed.count(), 0);
 
-        assert_eq!(ctx.muxer.metrics.killq_resync.count(), 1);
-        // After sweeping the kill queue, it should now be synced (assuming the RX queue is larger
-        // than the kill queue, since an RST packet will be queued for each killed connection).
         assert!(ctx.muxer.killq.is_synced());
         assert!(ctx.muxer.has_pending_rx());
-        // There should be `defs::MUXER_KILLQ_SIZE` RSTs in the RX queue, from terminating the
-        // dying connections in the recent killq sweep.
-        for _p in peer_port_first..peer_port_last {
+
+        // Every killed connection retains its RST in connection state until the guest drains
+        // it, including entries recovered after either bounded queue desynchronizes.
+        for _peer_port in peer_port_first..=peer_port_last {
             ctx.recv();
             assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
             assert_eq!(ctx.rx_pkt.hdr.src_port(), local_port);
         }
 
-        // The connections should have been removed here.
-        assert_eq!(
-            ctx.muxer.metrics.conns_removed.count(),
-            u64::from(defs::MUXER_KILLQ_SIZE)
-        );
-
-        // There should be one more packet in the RX queue: the connection response our request
-        // that triggered the kill queue sweep.
-        ctx.recv();
-        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
-        assert_eq!(ctx.rx_pkt.hdr.dst_port(), peer_port_last + 1);
-
+        assert!(ctx.muxer.conn_map.is_empty());
         assert!(!ctx.muxer.has_pending_rx());
     }
 

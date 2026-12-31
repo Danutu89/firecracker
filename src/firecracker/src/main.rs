@@ -491,6 +491,7 @@ fn resize_fdtable() -> Result<(), ResizeFdTableError> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlimit as *mut libc::rlimit) } < 0 {
         return Err(ResizeFdTableError::GetRlimit);
     }
+    vmm::devices::virtio::vsock::set_open_file_limit(rlimit.rlim_cur);
 
     // If no jailer is used, there might not be an NOFILE limit set. In this case, resize
     // the table to the default that the jailer would usually impose (2048)
