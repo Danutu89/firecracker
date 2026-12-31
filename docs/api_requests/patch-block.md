@@ -23,6 +23,19 @@ raw block device is mounted or accessible. Multiqueue follows the same update
 path, but Firecracker updates each queue separately, so in-flight I/O can
 observe a partially updated device.
 
+Firecracker checks the new file before it touches the drive: a file that cannot
+be opened, or whose [direct I/O](../block.md#direct-io) needs larger blocks than
+the drive advertises, fails the request and leaves the drive on the file it has.
+
+The requests in flight are finished on the old file, and answered, before the
+drive moves to the new one. With `cache_type` `Writeback` the old file is also
+flushed to disk. When the `PATCH` returns, Firecracker does no more I/O on the
+old file. If the flush fails, the `PATCH` fails; on a drive with several queues
+some may be on the new file by then, so repeat the request.
+
+A request past the end of the drive, for example one the guest makes after the
+file was replaced by an empty one, ends with `VIRTIO_BLK_S_IOERR`.
+
 ### Supported use case
 
 This feature was designed to work with a cooperative guest in order to
@@ -38,8 +51,50 @@ The following guarantees need to be provided:
   [block-discard.md](block-discard.md#discard-alignment-and-drive-updates) for
   details.
 
-Example sequence that configures a microVM with a placeholder drive and then
-updates it with the real one:
+### Attaching and detaching volumes
+
+A drive that starts on an empty file is a slot for a volume. It works the same
+on the MMIO transport (without `--enable-pci`, guests with `pci=off`) and on
+PCI, and needs nothing in the guest but the virtio-blk driver.
+
+1. Before boot, `PUT /drives/{id}` for as many slots as the microVM may need,
+   each with `path_on_host` pointing at an empty file. The guest sees
+   `/dev/vdX` with a size of 0. Slots may share one empty file.
+2. To attach, `PATCH /drives/{id}` with the `path_on_host` of the volume. The
+   guest gets a configuration interrupt, and the size of `/dev/vdX` becomes the
+   size of the volume.
+3. To detach, unmount the volume in the guest, then `PATCH /drives/{id}` with
+   the `path_on_host` of the empty file. The size is 0 again and the volume can
+   go elsewhere.
+
+What to know:
+
+- The guest learns of the change asynchronously, shortly after the `PATCH`
+  returns. Wait for `/sys/block/vdX/size` to change, or for the uevent with
+  `RESIZE=1`.
+- To put another volume in a slot, detach the first one before. Going straight
+  from one volume to the other leaves the first one's data in the guest's page
+  cache.
+- `is_read_only`, `blk_size`, `io_engine`, `direct_io`, `discard`,
+  `write_zeroes`, `cache_type` and `num_queues` belong to the slot and are fixed
+  at boot. Have one slot that is read-only and one that is not if both kinds are
+  needed. Set `blk_size` to 4096 on a slot with `direct_io`.
+- The volume is a raw image. A filesystem goes on the whole of it: a guest does
+  not look for partitions by itself when the size changes.
+- A jailed Firecracker opens the path inside its chroot. The volume has to be
+  there, for example as a hard link, a bind mount or a device node, and belong
+  to the user of the jail.
+- With `cache_type` `Unsafe`, what the guest wrote may still be in the host's
+  page cache after a detach. Other openers on the same host see it; a copy that
+  goes around the page cache needs a `sync` first.
+- A snapshot stores the path of whatever is in the slot. Detach before the
+  snapshot, or have the volume at the same path when it is loaded, or use
+  `drive_overrides`.
+
+### Example
+
+This sequence configures a microVM with a placeholder drive and then updates it
+with the real one:
 
 ```bash
 # Create and set up a block device.
@@ -53,7 +108,7 @@ curl --unix-socket ${socket} -i \
              \"drive_id\": \"scratch\",
              \"path_on_host\": \"${ro_drive_path}\",
              \"is_root_device\": false,
-             \"is_read_only\": true
+             \"is_read_only\": true,
              \"rate_limiter\": {
                 \"bandwidth\": {
                         \"size\": 100000,

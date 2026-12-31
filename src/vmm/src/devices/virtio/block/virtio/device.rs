@@ -140,14 +140,35 @@ impl DiskProperties {
         disk_image_path: &str,
         blk_size: u32,
     ) -> Result<(), VirtioBlockError> {
-        if blk_size.is_multiple_of(self.alignment) {
+        Self::check_alignment(disk_image_path, self.alignment, blk_size)
+    }
+
+    fn check_alignment(
+        disk_image_path: &str,
+        alignment: u32,
+        blk_size: u32,
+    ) -> Result<(), VirtioBlockError> {
+        if blk_size.is_multiple_of(alignment) {
             return Ok(());
         }
         Err(VirtioBlockError::DirectIoBlockSize(
             disk_image_path.to_string(),
-            self.alignment,
+            alignment,
             blk_size,
         ))
+    }
+
+    /// Whether a drive could be pointed at a file, without touching the drive.
+    fn check_file(
+        disk_image_path: &str,
+        is_disk_read_only: bool,
+        options: DiskOptions,
+        blk_size: u32,
+    ) -> Result<(), VirtioBlockError> {
+        let disk_image = Self::open_file(disk_image_path, is_disk_read_only, options.direct_io)?;
+        let alignment = Self::alignment_of(&disk_image, disk_image_path, options)?;
+        Self::check_alignment(disk_image_path, alignment, blk_size)?;
+        Self::arrival_of(disk_image_path).map(|_| ())
     }
 
     /// Turn off the host's readahead for a drive's backing file. The guest kernel reads ahead in
@@ -879,10 +900,26 @@ impl VirtioBlock {
         }
     }
 
+    /// What the drive's cache type asks for when it lets go of its backing file.
+    fn flush_mode(&self) -> FlushMode {
+        match self.config.cache_type {
+            CacheType::Unsafe => FlushMode::Drain,
+            CacheType::Writeback => FlushMode::DrainAndFlush,
+        }
+    }
+
     /// Update the backing file and the config space of the block device.
     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
         let config_path = disk_image_path.clone();
         let read_only = self.config.is_read_only;
+        // Before any queue changes, so that a file that will not do leaves the drive as it was.
+        DiskProperties::check_file(
+            &disk_image_path,
+            read_only,
+            self.config.disk_options(),
+            self.config_space.blk_size,
+        )?;
+        let flush_mode = self.flush_mode();
         let nsectors = match &mut self.state {
             BlockRuntimeState::Configuring(resources, _) => {
                 let (last, rest) = resources
@@ -895,17 +932,22 @@ impl VirtioBlock {
                 last.disk.nsectors
             }
             BlockRuntimeState::Inline(worker) => {
-                worker.update_disk_image(disk_image_path, read_only)?
+                worker.update_disk_image(disk_image_path, read_only, flush_mode)?
             }
             BlockRuntimeState::Threaded(active) => {
                 let (last, rest) = active
                     .worker_handles
                     .split_last()
                     .expect("threaded block device must have at least one worker");
+                // The flush of the last one covers what the others wrote to the same file.
                 for handle in rest {
-                    handle.update_disk_image(disk_image_path.clone(), read_only)?;
+                    handle.update_disk_image(
+                        disk_image_path.clone(),
+                        read_only,
+                        FlushMode::Drain,
+                    )?;
                 }
-                last.update_disk_image(disk_image_path, read_only)?
+                last.update_disk_image(disk_image_path, read_only, flush_mode)?
             }
             BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
         };
@@ -1270,10 +1312,7 @@ impl VirtioDevice for VirtioBlock {
 
 impl Drop for VirtioBlock {
     fn drop(&mut self) {
-        let flush_mode = match self.config.cache_type {
-            CacheType::Unsafe => FlushMode::Drain,
-            CacheType::Writeback => FlushMode::DrainAndFlush,
-        };
+        let flush_mode = self.flush_mode();
 
         match std::mem::replace(&mut self.state, BlockRuntimeState::Placeholder) {
             BlockRuntimeState::Inline(mut worker) => match flush_mode {
@@ -2046,7 +2085,12 @@ mod tests {
 
             assert_eq!(vq.used.idx.get(), 1);
             assert_eq!(vq.used.ring[0].get().id, 0);
-            assert_eq!(vq.used.ring[0].get().len, 0);
+            // Only the status was written.
+            assert_eq!(vq.used.ring[0].get().len, 1);
+            let status = mem
+                .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                .unwrap();
+            assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
         }
     }
 
@@ -2142,7 +2186,12 @@ mod tests {
 
                 assert_eq!(vq.used.idx.get(), 1);
                 assert_eq!(vq.used.ring[0].get().id, 0);
-                assert_eq!(vq.used.ring[0].get().len, 0);
+                // Only the status was written.
+                assert_eq!(vq.used.ring[0].get().len, 1);
+                let status = mem
+                    .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                    .unwrap();
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
             }
 
             {
@@ -2162,7 +2211,12 @@ mod tests {
 
                 assert_eq!(vq.used.idx.get(), 1);
                 assert_eq!(vq.used.ring[0].get().id, 0);
-                assert_eq!(vq.used.ring[0].get().len, 0);
+                // Only the status was written.
+                assert_eq!(vq.used.ring[0].get().len, 1);
+                let status = mem
+                    .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                    .unwrap();
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
             }
         }
     }
@@ -2336,7 +2390,12 @@ mod tests {
 
                 assert_eq!(vq.used.idx.get(), 1);
                 assert_eq!(vq.used.ring[0].get().id, 0);
-                assert_eq!(vq.used.ring[0].get().len, 0);
+                // Only the status was written.
+                assert_eq!(vq.used.ring[0].get().len, 1);
+                let status = mem
+                    .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                    .unwrap();
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
 
                 // Check that the data wasn't written to the file
                 let mut buf = [0u8; 512];
@@ -2427,8 +2486,13 @@ mod tests {
 
                 assert_eq!(vq.used.idx.get(), 1);
                 assert_eq!(vq.used.ring[0].get().id, 0);
-                // The descriptor should have been discarded.
-                assert_eq!(vq.used.ring[0].get().len, 0);
+                // The request should have failed.
+                // Only the status was written.
+                assert_eq!(vq.used.ring[0].get().len, 1);
+                let status = mem
+                    .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                    .unwrap();
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
 
                 // Check that no data was read.
                 let mut buf = [0u8; 512];
@@ -2490,8 +2554,13 @@ mod tests {
 
                 assert_eq!(vq.used.idx.get(), 1);
                 assert_eq!(vq.used.ring[0].get().id, 0);
-                // The descriptor should have been discarded.
-                assert_eq!(vq.used.ring[0].get().len, 0);
+                // The request should have failed.
+                // Only the status was written.
+                assert_eq!(vq.used.ring[0].get().len, 1);
+                let status = mem
+                    .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                    .unwrap();
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
 
                 // Check that no data was read.
                 let mut buf = [0u8; 512];
@@ -2735,7 +2804,12 @@ mod tests {
                 simulate_queue_event(&mut block, Some(true));
                 assert_eq!(vq.used.idx.get(), 1);
                 assert_eq!(vq.used.ring[0].get().id, 0);
-                assert_eq!(vq.used.ring[0].get().len, 0);
+                // Only the status was written.
+                assert_eq!(vq.used.ring[0].get().len, 1);
+                let status = mem
+                    .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                    .unwrap();
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
             }
         }
     }
@@ -3055,6 +3129,144 @@ mod tests {
             );
             assert_eq!(block.disk().image_id, id.as_slice());
         }
+    }
+
+    /// One page read or written at the start of the drive, up to where the engine has it.
+    fn submit_page<'a>(block: &mut VirtioBlock, vq: &VirtQueue<'a>, request_type: u32) {
+        let mem = vq.memory();
+        let chain = RequestDescriptorChain::new(vq);
+        chain.set_header(RequestHeader::new(request_type, 0));
+        chain.data_desc.flags.set(match request_type {
+            VIRTIO_BLK_T_IN => VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
+            _ => VIRTQ_DESC_F_NEXT,
+        });
+        // As the guest may leave it: it reads as success.
+        mem.write_obj(0u8, GuestAddress(chain.status_desc.addr.get()))
+            .unwrap();
+        block.queue_event(0).unwrap().write(1).unwrap();
+        block.process_queue_event();
+    }
+
+    fn page_status(vq: &VirtQueue) -> u32 {
+        let status_addr = GuestAddress(vq.dtable[2].addr.get());
+        u32::from(vq.memory().read_obj::<u8>(status_addr).unwrap())
+    }
+
+    /// The requests in flight end in the file that they were made to.
+    #[test]
+    fn test_update_disk_image_finishes_requests() {
+        use std::os::unix::fs::FileExt;
+
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let old = TempFile::new().unwrap();
+            old.as_file().set_len(0x4000).unwrap();
+            let new = TempFile::new().unwrap();
+            new.as_file().set_len(0x4000).unwrap();
+            let config = default_config(old.as_path().to_str().unwrap().to_string(), engine);
+            let mut block = VirtioBlock::new(config).unwrap();
+
+            let mem = default_mem();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            set_queue(&mut block, 0, vq.create_queue());
+            block.activate(mem.clone(), default_interrupt()).unwrap();
+            let data_addr = GuestAddress(RequestDescriptorChain::new(&vq).data_desc.addr.get());
+            mem.write_slice(&[0xa5; 0x1000], data_addr).unwrap();
+            submit_page(&mut block, &vq, VIRTIO_BLK_T_OUT);
+
+            block
+                .update_disk_image(new.as_path().to_str().unwrap().to_string())
+                .unwrap();
+            assert_eq!(vq.used.idx.get(), 1);
+            assert_eq!(page_status(&vq), VIRTIO_BLK_S_OK);
+
+            let mut page = [0; 0x1000];
+            old.as_file().read_exact_at(&mut page, 0).unwrap();
+            assert_eq!(page, [0xa5; 0x1000]);
+            new.as_file().read_exact_at(&mut page, 0).unwrap();
+            assert_eq!(page, [0; 0x1000]);
+        }
+    }
+
+    /// A drive starts on an empty file, gets a volume, and gives it back.
+    #[test]
+    fn test_attach_and_detach() {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::Ordering;
+
+        use crate::devices::virtio::transport::mmio::VIRTIO_MMIO_INT_CONFIG;
+
+        let empty = TempFile::new().unwrap();
+        let empty_path = empty.as_path().to_str().unwrap().to_string();
+        let volume = TempFile::new().unwrap();
+        volume.as_file().write_all_at(&[0x5a; 0x4000], 0).unwrap();
+        let volume_path = volume.as_path().to_str().unwrap().to_string();
+
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let mut block = VirtioBlock::new(default_config(empty_path.clone(), engine)).unwrap();
+            assert_eq!(block.config_space.capacity, 0);
+            let mem = default_mem();
+            let interrupt = default_interrupt();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            set_queue(&mut block, 0, vq.create_queue());
+            block.activate(mem.clone(), interrupt.clone()).unwrap();
+
+            // Next to an interrupt for the queue, if there is one.
+            let config_changed =
+                || interrupt.status().load(Ordering::SeqCst) & VIRTIO_MMIO_INT_CONFIG != 0;
+
+            for _ in 0..2 {
+                // Without a volume, a read fails and says so.
+                vq.used.idx.set(0);
+                set_queue(&mut block, 0, vq.create_queue());
+                submit_page(&mut block, &vq, VIRTIO_BLK_T_IN);
+                assert_eq!(vq.used.idx.get(), 1);
+                assert_eq!(page_status(&vq), VIRTIO_BLK_S_IOERR);
+
+                interrupt.ack_interrupt(VirtioInterruptType::Config);
+                block.update_disk_image(volume_path.clone()).unwrap();
+                assert!(config_changed());
+                assert_eq!(u64::from_le(block.config_space.capacity), 32);
+
+                vq.used.idx.set(0);
+                set_queue(&mut block, 0, vq.create_queue());
+                submit_page(&mut block, &vq, VIRTIO_BLK_T_IN);
+
+                // With the read possibly still in flight.
+                interrupt.ack_interrupt(VirtioInterruptType::Config);
+                block.update_disk_image(empty_path.clone()).unwrap();
+                assert!(config_changed());
+                assert_eq!(block.config_space.capacity, 0);
+                assert_eq!(vq.used.idx.get(), 1);
+                assert_eq!(page_status(&vq), VIRTIO_BLK_S_OK);
+                let data_addr = GuestAddress(vq.dtable[1].addr.get());
+                let mut page = [0; 0x1000];
+                mem.read_slice(&mut page, data_addr).unwrap();
+                assert_eq!(page, [0x5a; 0x1000]);
+            }
+        }
+    }
+
+    /// A file that will not do leaves the drive on the one it has.
+    #[test]
+    fn test_update_disk_image_refuses_larger_blocks() {
+        let file = TempFile::new_in(&std::env::current_dir().unwrap()).unwrap();
+        file.as_file().set_len(0x4000).unwrap();
+        let path = file.as_path().to_str().unwrap().to_string();
+        let other = TempFile::new_in(&std::env::current_dir().unwrap()).unwrap();
+        other.as_file().set_len(0x8000).unwrap();
+        let mut block = VirtioBlock::new(VirtioBlockConfig {
+            direct_io: true,
+            ..default_config(path.clone(), FileEngineType::Sync)
+        })
+        .unwrap();
+        // No file does direct I/O in blocks this small.
+        block.config_space.blk_size = 256;
+        assert!(matches!(
+            block.update_disk_image(other.as_path().to_str().unwrap().to_string()),
+            Err(VirtioBlockError::DirectIoBlockSize(_, _, 256))
+        ));
+        assert_eq!(block.config().path_on_host, path);
+        assert_eq!(block.disk().nsectors, 32);
     }
 
     #[test]

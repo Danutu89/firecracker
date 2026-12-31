@@ -111,6 +111,29 @@ pub struct PendingRequest {
     desc_idx: u16,
 }
 
+impl FinishedRequest {
+    /// Fails a request that could not be parsed, for example one past the end of the drive. The
+    /// status goes in the last descriptor of its chain, if there is one that can be written. A
+    /// guest that finds the byte as it left it may take the request for done: Linux does not clear
+    /// it, and zero is success.
+    pub fn failed_parse(head: DescriptorChain, mem: &GuestMemoryMmap) -> Self {
+        let mut status_desc = head;
+        while let Some(next) = status_desc.next_descriptor() {
+            status_desc = next;
+        }
+
+        let status = u8::try_from(VIRTIO_BLK_S_IOERR).unwrap();
+        let is_written = status_desc.index != head.index
+            && status_desc.is_write_only()
+            && status_desc.len >= 1
+            && mem.write_obj(status, status_desc.addr).is_ok();
+        FinishedRequest {
+            num_bytes_to_mem: u32::from(is_written),
+            desc_idx: head.index,
+        }
+    }
+}
+
 impl PendingRequest {
     fn write_status_and_finish(
         self,

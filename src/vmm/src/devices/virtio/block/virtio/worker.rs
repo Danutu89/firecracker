@@ -58,12 +58,18 @@ enum WorkerState {
 #[allow(clippy::large_enum_variant)]
 enum ControlMsg {
     Start(BlockWorker),
-    UpdateDiskImage { path: String, read_only: bool },
+    UpdateDiskImage {
+        path: String,
+        read_only: bool,
+        flush_mode: FlushMode,
+    },
     Reset,
     Pause(FlushMode),
     GetQueueState,
     CommitDirty,
-    Kick { resume: bool },
+    Kick {
+        resume: bool,
+    },
     Finish(FlushMode),
 }
 
@@ -166,10 +172,10 @@ impl BlockWorker {
                     Err(err) => {
                         error!("Failed to parse available descriptor chain: {:?}", err);
                         self.metrics.execute_fails.inc();
-                        ProcessingResult::Executed(FinishedRequest {
-                            num_bytes_to_mem: 0,
-                            desc_idx: head.index,
-                        })
+                        ProcessingResult::Executed(FinishedRequest::failed_parse(
+                            head,
+                            &self.active_state.mem,
+                        ))
                     }
                 };
 
@@ -224,6 +230,7 @@ impl BlockWorker {
 
         let engine = unwrap_async_file_engine_or_return!(&mut self.resources.disk.file_engine);
         let queue = &mut self.resources.queue;
+        let mut used_any = false;
 
         loop {
             match engine.pop(&self.active_state.mem) {
@@ -246,6 +253,7 @@ impl BlockWorker {
                         ),
                     };
                     let finished = pending.finish(&self.active_state.mem, res, &self.metrics);
+                    used_any = true;
                     queue
                         .add_used(finished.desc_idx, finished.num_bytes_to_mem)
                         .unwrap_or_else(|err| {
@@ -259,7 +267,7 @@ impl BlockWorker {
         }
         queue.advance_used_ring_idx();
 
-        if queue.prepare_kick() {
+        if used_any && queue.prepare_kick() {
             self.active_state
                 .interrupt
                 .trigger(VirtioInterruptType::Queue(self.resources.queue_idx))
@@ -296,14 +304,22 @@ impl BlockWorker {
         }
     }
 
-    /// Prepare device for being snapshotted.
-    pub(crate) fn prepare_save(&mut self, flush_mode: FlushMode) {
-        // Fsync errors are non-fatal; other drain errors are broken invariants.
+    /// Wait for the requests in flight and hand them back to the guest.
+    fn finish_requests(&mut self, flush_mode: FlushMode) -> Result<(), BlockIoError> {
         let result = match flush_mode {
             FlushMode::Drain => self.resources.disk.file_engine.drain(false),
             FlushMode::DrainAndFlush => self.resources.disk.file_engine.drain_and_flush(false),
         };
-        match result {
+        if matches!(&self.resources.disk.file_engine, FileEngine::Async(_)) {
+            self.process_async_completion_queue();
+        }
+        result
+    }
+
+    /// Prepare device for being snapshotted.
+    pub(crate) fn prepare_save(&mut self, flush_mode: FlushMode) {
+        // Fsync errors are non-fatal; other drain errors are broken invariants.
+        match self.finish_requests(flush_mode) {
             Ok(()) => {}
             Err(BlockIoError::Async(async_io::AsyncIoError::SyncAll(err))) => {
                 error!("Failed to flush block data for snapshot: {:?}", err);
@@ -316,17 +332,18 @@ impl BlockWorker {
             }
             Err(err) => panic!("Failed to drain block IO engine for snapshot: {err:?}"),
         }
-        if matches!(&self.resources.disk.file_engine, FileEngine::Async(_)) {
-            self.process_async_completion_queue();
-        }
     }
 
-    /// Update the backing file and return the new sector count.
+    /// Update the backing file and return the new sector count. The requests in flight were made
+    /// to the file that leaves, so they end there first; if that fails, the drive keeps it.
     pub fn update_disk_image(
         &mut self,
         disk_image_path: String,
         read_only: bool,
+        flush_mode: FlushMode,
     ) -> Result<u64, VirtioBlockError> {
+        self.finish_requests(flush_mode)
+            .map_err(VirtioBlockError::FileEngine)?;
         self.resources.disk.update(disk_image_path, read_only)?;
         Ok(self.resources.disk.nsectors)
     }
@@ -409,10 +426,12 @@ impl WorkerHandle {
         &self,
         disk_image_path: String,
         read_only: bool,
+        flush_mode: FlushMode,
     ) -> Result<u64, VirtioBlockError> {
         let msg = ControlMsg::UpdateDiskImage {
             path: disk_image_path,
             read_only,
+            flush_mode,
         };
         match self.request_response(msg) {
             ControlResponse::DiskUpdated(result) => result,
@@ -524,9 +543,11 @@ impl ThreadedWorker {
         while let Ok(msg) = self.from_vmm.try_recv() {
             match msg {
                 ControlMsg::Start(worker) => self.start_worker(worker, ops),
-                ControlMsg::UpdateDiskImage { path, read_only } => {
-                    self.update_disk_image(path, read_only)
-                }
+                ControlMsg::UpdateDiskImage {
+                    path,
+                    read_only,
+                    flush_mode,
+                } => self.update_disk_image(path, read_only, flush_mode),
                 ControlMsg::Pause(flush_mode) => self.pause_worker(flush_mode, ops),
                 ControlMsg::GetQueueState => self.send_queue_state(),
                 ControlMsg::CommitDirty => self.commit_dirty(),
@@ -559,10 +580,10 @@ impl ThreadedWorker {
             .expect("Failed to send block worker response");
     }
 
-    fn update_disk_image(&mut self, path: String, read_only: bool) {
+    fn update_disk_image(&mut self, path: String, read_only: bool, flush_mode: FlushMode) {
         let result = match &mut self.state {
             WorkerState::Running(worker) | WorkerState::Paused(worker) => {
-                worker.update_disk_image(path, read_only)
+                worker.update_disk_image(path, read_only, flush_mode)
             }
             WorkerState::Parked => panic!("Disk image update requested while worker is parked"),
             WorkerState::Finished => {
@@ -889,6 +910,8 @@ mod tests {
         )
         .unwrap();
 
-        worker.update_disk_image(String::new(), false).unwrap();
+        worker
+            .update_disk_image(String::new(), false, FlushMode::Drain)
+            .unwrap();
     }
 }
