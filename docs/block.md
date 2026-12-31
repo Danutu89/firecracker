@@ -160,6 +160,13 @@ Discard is disabled by default and is available only for writable drives that
 use the `Sync` IO engine. See [block-discard.md](api_requests/block-discard.md)
 for configuration details and backend behavior.
 
+### Host Readahead
+
+The guest kernel reads ahead in its own page cache. Firecracker therefore opens
+the backing file with `POSIX_FADV_RANDOM`, so the host reads what the guest asked
+for and no more. Custom seccomp filters have to allow `fadvise64` with that
+advice in the `vmm` and `blk_worker` categories.
+
 ### Files That Are Still Arriving
 
 A drive can be used while another process still downloads its file. See
