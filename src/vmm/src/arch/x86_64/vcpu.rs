@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use kvm_bindings::{
     CpuId, KVM_MAX_CPUID_ENTRIES, KVM_REG_GUEST_SSP, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO,
-    Msrs, Xsave, kvm_debugregs, kvm_device_attr, kvm_lapic_state, kvm_mp_state, kvm_regs,
-    kvm_sregs, kvm_vcpu_events, kvm_x86_reg_kvm, kvm_xcrs, kvm_xsave, kvm_xsave2,
+    Msrs, Xsave, kvm_debugregs, kvm_device_attr, kvm_lapic_state, kvm_mp_state, kvm_msr_entry,
+    kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_x86_reg_kvm, kvm_xcrs, kvm_xsave, kvm_xsave2,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
@@ -109,8 +109,8 @@ pub enum KvmVcpuError {
     VcpuSetMpState(kvm_ioctls::Error),
     /// Failed to set KVM vcpu msrs: {0}
     VcpuSetMsrs(kvm_ioctls::Error),
-    /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
-    VcpuSetMsrsIncomplete,
+    /// KVM refused to set the MSR {0:#x} to {1:#x}
+    VcpuSetMsr(u32, u64),
     /// Failed to set KVM vcpu regs: {0}
     VcpuSetRegs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu sregs: {0}
@@ -470,22 +470,48 @@ impl KvmVcpu {
         Ok(msrs.as_slice()[0].data)
     }
 
-    /// Writes `msrs` to this vCPU, failing unless KVM takes every one of them.
-    fn set_msrs(&self, msrs: &Msrs) -> Result<(), KvmVcpuError> {
-        let nmsrs = self.fd.set_msrs(msrs).map_err(KvmVcpuError::VcpuSetMsrs)?;
-        if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
-            return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
+    /// Sets MSRs of a snapshot with `KVM_SET_MSRS`, which stops at the first one KVM refuses.
+    ///
+    /// An MSR that KVM on this host does not list, and that was 0 in the snapshot, is left out: a
+    /// newer KVM lists MSRs that an older one has no setter for and refuses even as 0, and the
+    /// guest did not use one that is 0. Any other refusal fails, because the vCPU would run
+    /// without a value it relies on.
+    ///
+    /// Returns the MSRs left out.
+    fn set_saved_msrs(&self, mut entries: &[kvm_msr_entry]) -> Result<Vec<u32>, KvmVcpuError> {
+        let mut left_out = Vec::new();
+        while !entries.is_empty() {
+            let msrs = Msrs::from_entries(entries)?;
+            let set = self.fd.set_msrs(&msrs).map_err(KvmVcpuError::VcpuSetMsrs)?;
+            let Some(refused) = entries.get(set) else {
+                break;
+            };
+            if refused.data != 0 || self.msrs_to_save.contains(&refused.index) {
+                return Err(KvmVcpuError::VcpuSetMsr(refused.index, refused.data));
+            }
+            if self.index == 0 {
+                warn!(
+                    "Leaving out the MSR {:#x}: it was 0 and KVM on this host does not have it.",
+                    refused.index
+                );
+            }
+            left_out.push(refused.index);
+            entries = &entries[set + 1..];
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Writes one MSR of this vCPU.
     fn set_msr(&self, index: u32, data: u64) -> Result<(), KvmVcpuError> {
-        self.set_msrs(&Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
+        let msrs = Msrs::from_entries(&[kvm_msr_entry {
             index,
             data,
             ..Default::default()
-        }])?)
+        }])?;
+        match self.fd.set_msrs(&msrs).map_err(KvmVcpuError::VcpuSetMsrs)? {
+            1 => Ok(()),
+            _ => Err(KvmVcpuError::VcpuSetMsr(index, data)),
+        }
     }
 
     /// Restores the guest clock of this vCPU: moves its TSC back to its value in a snapshot, and
@@ -752,12 +778,13 @@ impl KvmVcpu {
 
     /// Saves the snapshot's MSR indices, in the same order, in subsequent snapshots of the
     /// restored vCPU.
-    fn restore_msr_indices(&mut self, state: &VcpuState) {
+    fn restore_msr_indices(&mut self, state: &VcpuState, left_out: &[u32]) {
         let snapshot_indices: Vec<u32> = state
             .saved_msrs
             .iter()
             .flat_map(|chunk| chunk.as_slice())
             .map(|entry| entry.index)
+            .filter(|index| !left_out.contains(index))
             .collect();
 
         if self.index == 0 {
@@ -943,12 +970,11 @@ impl KvmVcpu {
         // KVM arms the timer against the TSC at the time of the write. Moving the TSC back
         // afterwards cannot retract an interrupt already posted to the LAPIC. Filter by index
         // rather than assuming the deadline is in a chunk of its own.
+        let mut left_out = Vec::new();
         for msrs in &state.saved_msrs {
             let mut msrs = msrs.clone();
             msrs.retain(|msr| msr.index != MSR_IA32_TSC_DEADLINE);
-            if !msrs.as_slice().is_empty() {
-                self.set_msrs(&msrs)?;
-            }
+            left_out.extend(self.set_saved_msrs(msrs.as_slice())?);
         }
         // After CPUID: KVM only has the register if the guest CPUID has SHSTK.
         if let Some(guest_ssp) = state.guest_ssp {
@@ -960,7 +986,7 @@ impl KvmVcpu {
             .map_err(KvmVcpuError::VcpuSetVcpuEvents)?;
 
         self.kvmclock_ctrl();
-        self.restore_msr_indices(state);
+        self.restore_msr_indices(state, &left_out);
         Ok(())
     }
 }
@@ -1124,13 +1150,13 @@ impl Debug for VcpuState {
 pub(crate) mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
 
-    use kvm_bindings::kvm_msr_entry;
     use kvm_ioctls::Cap;
     use vm_memory::GuestAddress;
 
     use super::*;
     use crate::arch::BootProtocol;
     use crate::arch::x86_64::cpu_model::CpuModel;
+    use crate::arch::x86_64::generated::msr_index::{MSR_IA32_CR_PAT, MSR_IA32_SYSENTER_EIP};
     use crate::cpu_config::templates::{
         CpuTemplateType, CustomCpuTemplate, GetCpuTemplate, StaticCpuTemplate,
     };
@@ -1611,12 +1637,9 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn test_vcpu_restore_fails_on_unknown_msr() {
-        // A snapshot can hold an MSR that the restoring host's KVM does not implement, as one
-        // taken on a newer kernel can. KVM_SET_MSRS stops at the first MSR it cannot set and
-        // returns how many it wrote. The restore has to fail then, or the vCPU would run with
-        // the remaining MSRs unset.
+    /// The state of a configured vCPU, with `unknown` as the value of an MSR that KVM does not
+    /// implement. It comes second, so that KVM has MSRs to set before and after it.
+    fn state_with_unknown_msr(unknown: u64) -> VcpuState {
         let (vm, mut vcpu) = setup_vcpu(0x10000);
         configure_vcpu(
             &vm,
@@ -1630,9 +1653,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut state = vcpu.save_state().unwrap();
-
-        // As in `test_get_msrs_with_invalid_msr_index`, KVM does not implement MSR index 2.
-        // Put it second, so that KVM has MSRs to set before and after it.
         let chunk = &mut state.saved_msrs[0];
         let mut entries: Vec<_> = chunk
             .as_slice()
@@ -1640,13 +1660,71 @@ pub(crate) mod tests {
             .map(|entry| (entry.index, entry.data))
             .collect();
         assert!(entries.len() > 2);
-        entries[1] = (2, 0);
+        entries.insert(1, (UNKNOWN_MSR, unknown));
         *chunk = msrs_from_entries(&entries);
+        state
+    }
 
+    /// As in `test_get_msrs_with_invalid_msr_index`, KVM does not implement this MSR.
+    const UNKNOWN_MSR: u32 = 2;
+
+    #[test]
+    fn test_vcpu_restore_fails_on_unknown_msr() {
+        // A snapshot can hold an MSR that the restoring host's KVM does not implement, as one
+        // taken on a newer kernel can. KVM_SET_MSRS stops at the first MSR it cannot set and
+        // returns how many it wrote. The restore has to fail then, and to name the MSR, or the
+        // vCPU would run without a value that the guest set.
+        let state = state_with_unknown_msr(0x1800);
+        let (_restored_vm, mut restored_vcpu) = setup_vcpu(0x10000);
+        let error = restored_vcpu.restore_state(&state).unwrap_err();
+        assert!(matches!(
+            error,
+            KvmVcpuError::VcpuSetMsr(UNKNOWN_MSR, 0x1800)
+        ));
+        assert_eq!(
+            error.to_string(),
+            "KVM refused to set the MSR 0x2 to 0x1800"
+        );
+    }
+
+    #[test]
+    fn test_vcpu_restore_leaves_out_an_unknown_msr_that_is_zero() {
+        let mut state = state_with_unknown_msr(0);
+        // The last MSR that is set together with the unknown one gets a value to look for.
+        let entries = state.saved_msrs[0].as_mut_slice();
+        let sysenter = entries
+            .iter_mut()
+            .rfind(|entry| entry.index == MSR_IA32_SYSENTER_EIP)
+            .unwrap();
+        sysenter.data = 0x1234;
+
+        let (_restored_vm, mut restored_vcpu) = setup_vcpu(0x10000);
+        restored_vcpu.restore_state(&state).unwrap();
+
+        // The next snapshot has every MSR but the unknown one, which KVM could not read.
+        let saved = |state: &VcpuState| -> Vec<(u32, u64)> {
+            let entries = state.saved_msrs.iter().flat_map(|msrs| msrs.as_slice());
+            entries.map(|entry| (entry.index, entry.data)).collect()
+        };
+        let again = saved(&restored_vcpu.save_state().unwrap());
+        assert!(again.contains(&(MSR_IA32_SYSENTER_EIP, 0x1234)));
+        let indices = |saved: Vec<(u32, u64)>| -> Vec<u32> {
+            saved.into_iter().map(|(index, _)| index).collect()
+        };
+        let mut expected = indices(saved(&state));
+        expected.retain(|index| *index != UNKNOWN_MSR);
+        assert_eq!(indices(again), expected);
+    }
+
+    #[test]
+    fn test_vcpu_restore_fails_on_a_known_msr_that_is_refused() {
+        // KVM lists this MSR and refuses the value, which has reserved bits.
+        let mut state = state_with_unknown_msr(0);
+        state.saved_msrs[0] = msrs_from_entries(&[(MSR_IA32_CR_PAT, u64::MAX)]);
         let (_restored_vm, mut restored_vcpu) = setup_vcpu(0x10000);
         assert!(matches!(
             restored_vcpu.restore_state(&state),
-            Err(KvmVcpuError::VcpuSetMsrsIncomplete)
+            Err(KvmVcpuError::VcpuSetMsr(MSR_IA32_CR_PAT, u64::MAX))
         ));
     }
 
