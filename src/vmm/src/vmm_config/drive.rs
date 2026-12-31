@@ -61,6 +61,12 @@ pub struct BlockDeviceConfig {
     pub is_read_only: Option<bool>,
     /// If set to true, the drive advertises discard support to the guest.
     pub discard: Option<bool>,
+    /// If set to true, the drive advertises write-zeroes support to the guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_zeroes: Option<bool>,
+    /// If set to true, the backing file is opened with `O_DIRECT`, past the host's page cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_io: Option<bool>,
     /// Number of queues for the device, each processed on a dedicated worker thread.
     /// If unset, the device exposes a single queue processed on the VMM thread.
     /// Cannot exceed the configured vCPU count.
@@ -238,6 +244,8 @@ mod tests {
                 is_root_device: self.is_root_device,
                 is_read_only: self.is_read_only,
                 discard: self.discard,
+                write_zeroes: self.write_zeroes,
+                direct_io: self.direct_io,
                 num_queues: self.num_queues,
                 cache_type: self.cache_type,
                 dmb_size_mib: self.dmb_size_mib,
@@ -289,6 +297,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path),
             rate_limiter: None,
@@ -329,6 +339,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path),
             rate_limiter: None,
@@ -367,6 +379,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path),
             rate_limiter: None,
@@ -402,6 +416,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -424,6 +440,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -457,6 +475,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -479,6 +499,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -501,6 +523,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_3),
             rate_limiter: None,
@@ -548,6 +572,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -570,6 +596,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -592,6 +620,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_3),
             rate_limiter: None,
@@ -640,6 +670,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_1.clone()),
             rate_limiter: None,
@@ -664,6 +696,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_2.clone()),
             rate_limiter: None,
@@ -759,6 +793,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -781,6 +817,8 @@ mod tests {
 
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -813,6 +851,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: Some(false),
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(dummy_file.as_path().to_str().unwrap().to_string()),
             rate_limiter: None,
@@ -854,6 +894,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(backing_file.as_path().to_str().unwrap().to_string()),
             rate_limiter: None,

@@ -827,6 +827,8 @@ fn test_preboot_load_snap_disallowed_after_boot_resources() {
 
         is_read_only: Some(false),
         discard: None,
+        write_zeroes: None,
+        direct_io: None,
         num_queues: None,
         path_on_host: Some(tmp_file),
         rate_limiter: None,

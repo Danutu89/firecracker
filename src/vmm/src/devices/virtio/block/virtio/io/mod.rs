@@ -47,6 +47,17 @@ impl BlockIoError {
             _ => false,
         }
     }
+
+    /// Whether the backing file cannot do what was asked, as opposed to having failed at it.
+    pub fn is_unsupported(&self) -> bool {
+        match self {
+            BlockIoError::Async(AsyncIoError::IO(err))
+            | BlockIoError::Sync(SyncIoError::Discard(err) | SyncIoError::WriteZeroes(err)) => {
+                err.raw_os_error() == Some(libc::EOPNOTSUPP)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -74,10 +85,15 @@ impl From<&FileEngine> for DiskImageFormat {
 }
 
 impl FileEngine {
-    pub fn from_file(file: File, engine_type: FileEngineType) -> Result<FileEngine, BlockIoError> {
+    /// `punch_holes` is for a drive with discard or write-zeroes requests.
+    pub fn from_file(
+        file: File,
+        engine_type: FileEngineType,
+        punch_holes: bool,
+    ) -> Result<FileEngine, BlockIoError> {
         match engine_type {
             FileEngineType::Async => Ok(FileEngine::Async(
-                AsyncFileEngine::from_file(file).map_err(BlockIoError::Async)?,
+                AsyncFileEngine::from_file(file, punch_holes).map_err(BlockIoError::Async)?,
             )),
             FileEngineType::Sync => Ok(FileEngine::Sync(SyncFileEngine::from_file(file))),
         }
@@ -206,14 +222,37 @@ impl FileEngine {
         req: PendingRequest,
     ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
         match self {
-            FileEngine::Async(engine) => match engine.discard(range) {
-                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+            FileEngine::Async(engine) => match engine.push_punch_hole(range, req) {
+                Ok(_) => Ok(FileEngineOk::Submitted),
                 Err(err) => Err(RequestError {
-                    req,
-                    error: BlockIoError::Async(err),
+                    req: err.req,
+                    error: BlockIoError::Async(err.error),
                 }),
             },
             FileEngine::Sync(engine) => match engine.discard(range) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::Sync(err),
+                }),
+            },
+            FileEngine::Vmdk(_) => Err(RequestError {
+                req,
+                error: BlockIoError::Vmdk(VmdkIoError::WriteNotSupported),
+            }),
+        }
+    }
+
+    /// Make a range read as zeros.
+    pub fn write_zeroes(
+        &mut self,
+        range: (u64, u32),
+        req: PendingRequest,
+    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
+        match self {
+            // The hole that a discard punches there already reads as zeros.
+            FileEngine::Async(_) => self.discard(range, req),
+            FileEngine::Sync(engine) => match engine.write_zeroes(range) {
                 Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
                 Err(err) => Err(RequestError {
                     req,
@@ -324,7 +363,7 @@ pub mod tests {
         let mem = create_mem();
         // Create backing file.
         let file = TempFile::new().unwrap().into_file();
-        let mut engine = FileEngine::from_file(file, FileEngineType::Sync).unwrap();
+        let mut engine = FileEngine::from_file(file, FileEngineType::Sync, false).unwrap();
 
         let data = vmm_sys_util::rand::rand_alphanumerics(FILE_LEN as usize)
             .as_bytes()
@@ -413,7 +452,7 @@ pub mod tests {
             .open(temp_file.as_path())
             .unwrap();
         let mut engine =
-            FileEngine::from_file(temp_file.into_file(), FileEngineType::Sync).unwrap();
+            FileEngine::from_file(temp_file.into_file(), FileEngineType::Sync, false).unwrap();
         let data = vmm_sys_util::rand::rand_alphanumerics(FILE_LEN as usize)
             .as_bytes()
             .to_vec();
@@ -465,7 +504,7 @@ pub mod tests {
 
         // A `pread` that fails outright writes nothing, so nothing is marked: on the write-only
         // handle `pread` fails with EBADF on the first call.
-        let mut engine = FileEngine::from_file(write_only, FileEngineType::Sync).unwrap();
+        let mut engine = FileEngine::from_file(write_only, FileEngineType::Sync, false).unwrap();
         let mem = create_mem();
         match engine.read(
             0,
@@ -487,7 +526,7 @@ pub mod tests {
     fn test_async() {
         // Create backing file.
         let file = TempFile::new().unwrap().into_file();
-        let mut engine = FileEngine::from_file(file, FileEngineType::Async).unwrap();
+        let mut engine = FileEngine::from_file(file, FileEngineType::Async, true).unwrap();
 
         let data = vmm_sys_util::rand::rand_alphanumerics(FILE_LEN as usize)
             .as_bytes()

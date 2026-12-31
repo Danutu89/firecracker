@@ -11,6 +11,7 @@ use vm_memory::{
     WriteVolatile,
 };
 
+use crate::io_uring::operation::PUNCH_HOLE_KEEP_SIZE;
 use crate::utils::usize_to_u64;
 use crate::vstate::memory::{BitmapSlice, GuestAddress, GuestMemoryMmap};
 
@@ -18,6 +19,8 @@ use crate::vstate::memory::{BitmapSlice, GuestAddress, GuestMemoryMmap};
 pub enum SyncIoError {
     /// Discard: {0}
     Discard(std::io::Error),
+    /// WriteZeroes: {0}
+    WriteZeroes(std::io::Error),
     /// Flush: {0}
     Flush(std::io::Error),
     /// SyncAll: {0}
@@ -35,8 +38,29 @@ pub struct SyncFileEngine {
 unsafe impl Send for SyncFileEngine {}
 
 const BLKDISCARD: libc::Ioctl = 0x1277;
-const FALLOC_FL_KEEP_SIZE: libc::c_int = 0x01;
-const FALLOC_FL_PUNCH_HOLE: libc::c_int = 0x02;
+
+/// Deallocate a range of a file or a block device. It reads as zeros afterwards.
+pub(super) fn file_punch_hole(
+    file: &File,
+    (offset, len): (u64, u32),
+) -> Result<(), std::io::Error> {
+    let off = libc::off_t::try_from(offset).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "hole offset overflow")
+    })?;
+    // SAFETY: file is a valid fd and fallocate does not retain the passed values.
+    let ret = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            PUNCH_HOLE_KEEP_SIZE,
+            off,
+            libc::off_t::from(len),
+        )
+    };
+    if ret < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub(super) fn file_discard_range(file: &File, range: (u64, u32)) -> Result<u32, std::io::Error> {
     let file_type = file.metadata()?.file_type();
@@ -57,24 +81,7 @@ pub(super) fn file_discard_range(file: &File, range: (u64, u32)) -> Result<u32, 
             return Err(std::io::Error::last_os_error());
         }
     } else {
-        let off = libc::off_t::try_from(offset).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "discard offset overflow")
-        })?;
-        let len = libc::off_t::try_from(len).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "discard length overflow")
-        })?;
-        // SAFETY: file is a valid fd and fallocate does not retain the passed values.
-        let ret = unsafe {
-            libc::fallocate(
-                file.as_raw_fd(),
-                FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
-                off,
-                len,
-            )
-        };
-        if ret < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        file_punch_hole(file, range)?;
     }
 
     Ok(discarded)
@@ -214,6 +221,13 @@ impl SyncFileEngine {
 
     pub fn discard(&mut self, range: (u64, u32)) -> Result<u32, SyncIoError> {
         file_discard_range(&self.file, range).map_err(SyncIoError::Discard)
+    }
+
+    /// Unlike `BLKDISCARD`, which [`Self::discard`] uses on a block device, a hole is sure to read
+    /// as zeros.
+    pub fn write_zeroes(&mut self, range: (u64, u32)) -> Result<u32, SyncIoError> {
+        file_punch_hole(&self.file, range).map_err(SyncIoError::WriteZeroes)?;
+        Ok(range.1)
     }
 }
 

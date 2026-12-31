@@ -820,6 +820,8 @@ mod tests {
 
                 is_read_only: Some(false),
                 discard: None,
+                write_zeroes: None,
+                direct_io: None,
                 num_queues: None,
                 path_on_host: Some(tmp_file.as_path().to_str().unwrap().to_string()),
                 rate_limiter: Some(RateLimiterConfig::default()),

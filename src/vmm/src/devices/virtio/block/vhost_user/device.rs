@@ -77,6 +77,8 @@ impl TryFrom<&BlockDeviceConfig> for VhostUserBlockConfig {
             dmb_size_mib: None,
             is_read_only: None,
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: None,
             rate_limiter: None,
@@ -454,6 +456,8 @@ mod tests {
 
             is_read_only: None,
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: None,
             rate_limiter: None,
@@ -498,6 +502,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
@@ -519,6 +525,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,

@@ -1283,6 +1283,8 @@ pub(crate) mod tests {
 
                 is_read_only: Some(custom_block_cfg.is_read_only),
                 discard: None,
+                write_zeroes: None,
+                direct_io: None,
                 num_queues: None,
                 path_on_host: Some(
                     block_files

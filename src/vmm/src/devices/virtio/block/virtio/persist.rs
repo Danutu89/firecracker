@@ -20,7 +20,7 @@ use crate::devices::virtio::block::virtio::device::{
 use crate::devices::virtio::block::virtio::metrics::{BlockDeviceMetrics, METRICS};
 use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::generated::virtio_blk::{
-    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_WRITE_ZEROES,
 };
 use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
 use crate::rate_limiter::RateLimiter;
@@ -38,22 +38,37 @@ pub enum FileEngineTypeState {
     Sync,
     /// Async File Engine.
     Async,
+    // The snapshot format does not describe itself, so a new field in `VirtioBlockState` would
+    // keep older snapshots from loading. New values here do not.
+    /// Sync File Engine with direct I/O.
+    SyncDirect,
+    /// Async File Engine with direct I/O.
+    AsyncDirect,
 }
 
-impl From<FileEngineType> for FileEngineTypeState {
-    fn from(file_engine_type: FileEngineType) -> Self {
-        match file_engine_type {
-            FileEngineType::Sync => FileEngineTypeState::Sync,
-            FileEngineType::Async => FileEngineTypeState::Async,
+impl FileEngineTypeState {
+    fn new(file_engine_type: FileEngineType, direct_io: bool) -> Self {
+        match (file_engine_type, direct_io) {
+            (FileEngineType::Sync, false) => FileEngineTypeState::Sync,
+            (FileEngineType::Async, false) => FileEngineTypeState::Async,
+            (FileEngineType::Sync, true) => FileEngineTypeState::SyncDirect,
+            (FileEngineType::Async, true) => FileEngineTypeState::AsyncDirect,
         }
+    }
+
+    fn direct_io(self) -> bool {
+        matches!(
+            self,
+            FileEngineTypeState::SyncDirect | FileEngineTypeState::AsyncDirect
+        )
     }
 }
 
 impl From<FileEngineTypeState> for FileEngineType {
     fn from(file_engine_type_state: FileEngineTypeState) -> Self {
         match file_engine_type_state {
-            FileEngineTypeState::Sync => FileEngineType::Sync,
-            FileEngineTypeState::Async => FileEngineType::Async,
+            FileEngineTypeState::Sync | FileEngineTypeState::SyncDirect => FileEngineType::Sync,
+            FileEngineTypeState::Async | FileEngineTypeState::AsyncDirect => FileEngineType::Async,
         }
     }
 }
@@ -106,7 +121,10 @@ impl Persist<'_> for VirtioBlock {
             disk_path: self.config.path_on_host.clone(),
             virtio_state,
             rate_limiter_state: self.lock_rate_limiter().save(),
-            file_engine_type: FileEngineTypeState::from(self.file_engine_type()),
+            file_engine_type: FileEngineTypeState::new(
+                self.file_engine_type(),
+                self.config.direct_io,
+            ),
             blk_size: self.config_space.blk_size,
             topology: self.config_space.topology,
             discard_sector_alignment: self.config_space.discard_sector_alignment,
@@ -138,6 +156,9 @@ impl Persist<'_> for VirtioBlock {
             dmb_size_mib: None,
             is_read_only,
             discard: state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
+            write_zeroes: state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES)
+                != 0,
+            direct_io: state.file_engine_type.direct_io(),
             num_queues: state.num_queues,
             path_on_host: state.disk_path.clone(),
             rate_limiter: rate_limiter_config.into_option(),
@@ -167,10 +188,15 @@ impl Persist<'_> for VirtioBlock {
                     is_read_only,
                     state.file_engine_type.into(),
                     state.disk_image_format,
+                    config.disk_options(),
                 )?,
                 is_io_engine_throttled: false,
             });
         }
+
+        resources[0]
+            .disk
+            .check_block_size(&state.disk_path, state.blk_size)?;
 
         let config_space = ConfigSpace {
             capacity: resources[0].disk.nsectors.to_le(),
@@ -230,6 +256,8 @@ mod tests {
             partuuid: None,
             is_read_only: false,
             discard: false,
+            write_zeroes: false,
+            direct_io: false,
             num_queues: None,
             cache_type: CacheType::Writeback,
             dmb_size_mib: None,
@@ -250,18 +278,65 @@ mod tests {
     #[test]
     fn test_file_engine_type() {
         // Test conversions between FileEngineType and FileEngineTypeState.
-        assert_eq!(
-            FileEngineTypeState::Async,
-            FileEngineTypeState::from(FileEngineType::Async)
-        );
-        assert_eq!(
-            FileEngineTypeState::Sync,
-            FileEngineTypeState::from(FileEngineType::Sync)
-        );
-        assert_eq!(FileEngineType::Async, FileEngineTypeState::Async.into());
-        assert_eq!(FileEngineType::Sync, FileEngineTypeState::Sync.into());
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            for direct_io in [false, true] {
+                let state = FileEngineTypeState::new(engine, direct_io);
+                assert_eq!(FileEngineType::from(state), engine);
+                assert_eq!(state.direct_io(), direct_io);
+            }
+        }
         // Test default impl.
         assert_eq!(FileEngineTypeState::default(), FileEngineTypeState::Sync);
+    }
+
+    /// The engine of a snapshot from before direct I/O reads as the same engine without it, and
+    /// takes the same bytes.
+    #[test]
+    fn test_file_engine_type_of_an_older_snapshot() {
+        #[derive(Serialize)]
+        enum Older {
+            Sync,
+            Async,
+        }
+        // Among other values, since the format packs neighbours together.
+        let older = [
+            (7u32, Older::Sync, true),
+            (8, Older::Async, false),
+            (9, Older::Sync, false),
+        ];
+        let newer = [
+            (7u32, FileEngineTypeState::Sync, true),
+            (8, FileEngineTypeState::Async, false),
+            (9, FileEngineTypeState::Sync, false),
+        ];
+        let bytes = bitcode::serialize(&older).unwrap();
+        assert_eq!(bytes, bitcode::serialize(&newer).unwrap());
+        let read: [(u32, FileEngineTypeState, bool); 3] = bitcode::deserialize(&bytes).unwrap();
+        assert_eq!(read, newer);
+    }
+
+    /// Write-zeroes, discard and direct I/O come back from a snapshot.
+    #[test]
+    fn test_persistence_of_disk_options() {
+        let f = TempFile::new_in(&std::env::current_dir().unwrap()).unwrap();
+        f.as_file().set_len(0x4000).unwrap();
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            for (write_zeroes, direct_io) in [(true, false), (false, true), (true, true)] {
+                let config = VirtioBlockConfig {
+                    write_zeroes,
+                    direct_io,
+                    ..default_config(f.as_path().to_str().unwrap().to_string(), engine)
+                };
+                let block = VirtioBlock::new(config).unwrap();
+                let restored = VirtioBlock::restore(
+                    BlockConstructorArgs { mem: default_mem() },
+                    &bitcode::deserialize(&bitcode::serialize(&block.save()).unwrap()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(restored.config(), block.config());
+                assert_eq!(restored.config_space, block.config_space);
+            }
+        }
     }
 
     #[test]
@@ -277,6 +352,8 @@ mod tests {
             partuuid: None,
             is_read_only: false,
             discard: false,
+            write_zeroes: false,
+            direct_io: false,
             num_queues: None,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: Some(DmbSizeMib::try_from(32).unwrap()),

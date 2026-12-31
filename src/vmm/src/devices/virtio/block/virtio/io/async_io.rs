@@ -19,8 +19,6 @@ use crate::vstate::memory::{GuestAddress, GuestMemoryExtension, GuestMemoryMmap}
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum AsyncIoError {
-    /// Not implemented
-    NotImplemented,
     /// IO: {0}
     IO(std::io::Error),
     /// IoUring: {0}
@@ -40,6 +38,8 @@ pub struct AsyncFileEngine {
     file: File,
     ring: IoUring<WrappedRequest>,
     completion_evt: EventFd,
+    /// Whether the ring takes hole punching, for discard and write-zeroes requests.
+    punch_holes: bool,
 }
 
 #[derive(Debug)]
@@ -73,38 +73,44 @@ impl AsyncFileEngine {
     fn new_ring(
         file: &File,
         completion_fd: RawFd,
+        punch_holes: bool,
     ) -> Result<IoUring<WrappedRequest>, IoUringError> {
+        let mut restrictions = vec![
+            // Make sure we only allow operations on pre-registered fds.
+            Restriction::RequireFixedFds,
+            // Allowlist of opcodes.
+            Restriction::AllowOpCode(OpCode::Read),
+            Restriction::AllowOpCode(OpCode::Write),
+            Restriction::AllowOpCode(OpCode::Fsync),
+        ];
+        if punch_holes {
+            restrictions.push(Restriction::AllowOpCode(OpCode::Fallocate));
+        }
         IoUring::new(
             u32::from(IO_URING_NUM_ENTRIES),
             vec![file],
-            vec![
-                // Make sure we only allow operations on pre-registered fds.
-                Restriction::RequireFixedFds,
-                // Allowlist of opcodes.
-                Restriction::AllowOpCode(OpCode::Read),
-                Restriction::AllowOpCode(OpCode::Write),
-                Restriction::AllowOpCode(OpCode::Fsync),
-            ],
+            restrictions,
             Some(completion_fd),
         )
     }
 
-    pub fn from_file(file: File) -> Result<AsyncFileEngine, AsyncIoError> {
+    pub fn from_file(file: File, punch_holes: bool) -> Result<AsyncFileEngine, AsyncIoError> {
         log_dev_preview_warning("Async file IO", Option::None);
 
         let completion_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(AsyncIoError::EventFd)?;
-        let ring =
-            Self::new_ring(&file, completion_evt.as_raw_fd()).map_err(AsyncIoError::IoUring)?;
+        let ring = Self::new_ring(&file, completion_evt.as_raw_fd(), punch_holes)
+            .map_err(AsyncIoError::IoUring)?;
 
         Ok(AsyncFileEngine {
             file,
             ring,
             completion_evt,
+            punch_holes,
         })
     }
 
     pub fn update_file(&mut self, file: File) -> Result<(), AsyncIoError> {
-        let ring = Self::new_ring(&file, self.completion_evt.as_raw_fd())
+        let ring = Self::new_ring(&file, self.completion_evt.as_raw_fd(), self.punch_holes)
             .map_err(AsyncIoError::IoUring)?;
 
         self.file = file;
@@ -199,8 +205,24 @@ impl AsyncFileEngine {
             })
     }
 
-    pub fn discard(&mut self, _range: (u64, u32)) -> Result<u32, AsyncIoError> {
-        Err(AsyncIoError::NotImplemented)
+    /// Queue a hole in the file: the range is deallocated and reads as zeros. Serves discard and
+    /// write-zeroes requests alike, on regular files as on block devices.
+    pub fn push_punch_hole(
+        &mut self,
+        (offset, len): (u64, u32),
+        req: PendingRequest,
+    ) -> Result<(), RequestError<AsyncIoError>> {
+        self.ring
+            .push(Operation::punch_hole(
+                0,
+                len,
+                offset,
+                WrappedRequest::new(req),
+            ))
+            .map_err(|(io_uring_error, data)| RequestError {
+                req: data.req,
+                error: AsyncIoError::IoUring(io_uring_error),
+            })
     }
 
     pub fn kick_submission_queue(&mut self) -> Result<(), AsyncIoError> {

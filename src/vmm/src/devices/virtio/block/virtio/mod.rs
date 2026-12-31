@@ -54,10 +54,14 @@ pub enum VirtioBlockError {
     InvalidDataLength,
     /// The requested operation would cause a seek beyond disk end.
     InvalidOffset,
-    /// Discard is not supported with the async IO engine.
-    DiscardAsyncUnsupported,
     /// Discard is not supported with read-only drives.
     DiscardReadOnlyUnsupported,
+    /// Write-zeroes is not supported with read-only drives.
+    WriteZeroesReadOnlyUnsupported,
+    /// Direct I/O is only supported with raw images.
+    DirectIoRawOnly,
+    /// Direct I/O on {0} needs a logical block size of at least {1} bytes, and the drive has {2}.
+    DirectIoBlockSize(String, u32, u32),
     /// Guest gave us a read only descriptor that protocol says to write to.
     UnexpectedReadOnlyDescriptor,
     /// Guest gave us a write only descriptor that protocol says to read from.

@@ -1239,6 +1239,8 @@ pub(crate) mod tests {
             cache_type: CacheType::Unsafe,
             is_read_only: Some(false),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some(f.as_path().to_str().unwrap().to_string()),
             rate_limiter: None,

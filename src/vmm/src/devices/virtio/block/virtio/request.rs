@@ -16,7 +16,7 @@ use crate::devices::virtio::block::virtio::metrics::BlockDeviceMetrics;
 pub use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
     VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN,
-    VIRTIO_BLK_T_OUT,
+    VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_WRITE_ZEROES, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP,
 };
 use crate::devices::virtio::queue::DescriptorChain;
 use crate::logger::{IncMetric, error};
@@ -36,9 +36,17 @@ pub enum RequestType {
     In,
     Out,
     Discard,
+    WriteZeroes,
     Flush,
     GetDeviceID,
     Unsupported(u32),
+}
+
+impl RequestType {
+    /// Whether the request carries a range of sectors in place of data.
+    fn has_range(self) -> bool {
+        matches!(self, RequestType::Discard | RequestType::WriteZeroes)
+    }
 }
 
 impl From<u32> for RequestType {
@@ -47,6 +55,7 @@ impl From<u32> for RequestType {
             VIRTIO_BLK_T_IN => RequestType::In,
             VIRTIO_BLK_T_OUT => RequestType::Out,
             VIRTIO_BLK_T_DISCARD => RequestType::Discard,
+            VIRTIO_BLK_T_WRITE_ZEROES => RequestType::WriteZeroes,
             VIRTIO_BLK_T_FLUSH => RequestType::Flush,
             VIRTIO_BLK_T_GET_ID => RequestType::GetDeviceID,
             t => RequestType::Unsupported(t),
@@ -172,7 +181,7 @@ impl PendingRequest {
                 }
                 status
             }
-            (Ok(_), RequestType::Discard) => Status::Ok {
+            (Ok(_), RequestType::Discard | RequestType::WriteZeroes) => Status::Ok {
                 num_bytes_to_mem: 0,
             },
             (Ok(_), RequestType::Flush) => {
@@ -186,6 +195,12 @@ impl PendingRequest {
             }
             (Err(IoErr::UnsupportedRequest(op)), _) | (_, RequestType::Unsupported(op)) => {
                 Status::Unsupported { op }
+            }
+            // The guest then writes the zeros itself.
+            (Err(IoErr::FileEngine(err)), RequestType::WriteZeroes) if err.is_unsupported() => {
+                Status::Unsupported {
+                    op: VIRTIO_BLK_T_WRITE_ZEROES,
+                }
             }
             (Err(err), _) => Status::IoErr {
                 num_bytes_to_mem: 0,
@@ -304,7 +319,7 @@ impl Request {
                 .ok_or(VirtioBlockError::DescriptorChainTooShort)?;
 
             if data_desc.is_write_only()
-                && (req.r#type == RequestType::Out || req.r#type == RequestType::Discard)
+                && (req.r#type == RequestType::Out || req.r#type.has_range())
             {
                 return Err(VirtioBlockError::UnexpectedWriteOnlyDescriptor);
             }
@@ -339,7 +354,12 @@ impl Request {
                 return Err(VirtioBlockError::InvalidDataLength);
             }
             RequestType::Discard => {
-                req.validate_discard_ranges(mem, num_disk_sectors)?;
+                req.validate_range(mem, num_disk_sectors, 0)?;
+            }
+            // Whether the guest allows it or not, the range is deallocated: the space of a sparse
+            // file was never reserved for it.
+            RequestType::WriteZeroes => {
+                req.validate_range(mem, num_disk_sectors, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP)?;
             }
             _ => {}
         }
@@ -358,10 +378,11 @@ impl Request {
         Ok(req)
     }
 
-    fn validate_discard_ranges(
+    fn validate_range(
         &mut self,
         mem: &GuestMemoryMmap,
         num_disk_sectors: u64,
+        allowed_flags: u32,
     ) -> Result<(), VirtioBlockError> {
         if self.data_len != DISCARD_RANGE_SIZE {
             return Err(VirtioBlockError::InvalidDataLength);
@@ -371,7 +392,10 @@ impl Request {
             .read_obj(self.data_addr)
             .map_err(VirtioBlockError::GuestMemory)?;
 
-        if range.num_sectors == 0 || range.num_sectors > MAX_DISCARD_SECTORS || range.flags != 0 {
+        if range.num_sectors == 0
+            || range.num_sectors > MAX_DISCARD_SECTORS
+            || range.flags & !allowed_flags != 0
+        {
             return Err(VirtioBlockError::InvalidDataLength);
         }
 
@@ -439,12 +463,13 @@ impl Request {
         mem: &GuestMemoryMmap,
         block_metrics: &BlockDeviceMetrics,
         discard_supported: bool,
+        write_zeroes_supported: bool,
     ) -> ProcessingResult {
         let pending = self.to_pending_request(desc_idx);
         let start = match self.r#type {
             RequestType::In | RequestType::Out => Some(self.offset()),
-            // A parsed discard holds its start in bytes.
-            RequestType::Discard => Some(self.sector),
+            // A parsed range holds its start in bytes.
+            RequestType::Discard | RequestType::WriteZeroes => Some(self.sector),
             _ => None,
         };
         if let (Some(arrival), Some(start)) = (&disk.arrival, start)
@@ -478,6 +503,18 @@ impl Request {
 
                 disk.file_engine
                     .discard((self.sector, self.data_len), pending)
+            }
+            RequestType::WriteZeroes => {
+                if !write_zeroes_supported {
+                    return ProcessingResult::Executed(pending.finish(
+                        mem,
+                        Err(IoErr::UnsupportedRequest(VIRTIO_BLK_T_WRITE_ZEROES)),
+                        block_metrics,
+                    ));
+                }
+
+                disk.file_engine
+                    .write_zeroes((self.sector, self.data_len), pending)
             }
             RequestType::Flush => disk.file_engine.flush(pending),
             RequestType::GetDeviceID => {
@@ -547,6 +584,7 @@ mod tests {
             VIRTIO_BLK_T_IN,
             VIRTIO_BLK_T_OUT,
             VIRTIO_BLK_T_DISCARD,
+            VIRTIO_BLK_T_WRITE_ZEROES,
             VIRTIO_BLK_T_FLUSH,
             VIRTIO_BLK_T_GET_ID,
         ];
@@ -573,6 +611,10 @@ mod tests {
         assert_eq!(
             RequestType::from(VIRTIO_BLK_T_DISCARD),
             RequestType::Discard
+        );
+        assert_eq!(
+            RequestType::from(VIRTIO_BLK_T_WRITE_ZEROES),
+            RequestType::WriteZeroes
         );
         assert_eq!(RequestType::from(VIRTIO_BLK_T_FLUSH), RequestType::Flush);
         assert_eq!(
@@ -604,7 +646,7 @@ mod tests {
                 request.r#type,
                 RequestType::from(expected_header.request_type)
             );
-            if request.r#type == RequestType::Discard {
+            if request.r#type.has_range() {
                 let range: DiscardWriteZeroes = memory
                     .read_obj(GuestAddress(self.data_desc.addr.get()))
                     .unwrap();
@@ -614,7 +656,7 @@ mod tests {
                 assert_eq!(request.sector, expected_header.sector);
             }
 
-            if check_data && request.r#type != RequestType::Discard {
+            if check_data && !request.r#type.has_range() {
                 assert_eq!(request.data_addr.raw_value(), self.data_desc.addr.get());
                 assert_eq!(request.data_len, self.data_desc.len.get());
             }
@@ -878,6 +920,7 @@ mod tests {
             (u32, std::sync::Arc<fn() -> Self>),
             (u32, std::sync::Arc<fn() -> Self>),
             (u32, std::sync::Arc<fn() -> Self>),
+            (u32, std::sync::Arc<fn() -> Self>),
             (
                 u32,
                 std::sync::Arc<Map<<u32 as Arbitrary>::Strategy, fn(u32) -> Self>>,
@@ -885,7 +928,7 @@ mod tests {
         )>;
 
         fn arbitrary_with(_: Self::Parameters) -> Self::Strategy {
-            const FIRST_UNSUPPORTED_REQUEST_ID: u32 = VIRTIO_BLK_T_DISCARD + 1;
+            const FIRST_UNSUPPORTED_REQUEST_ID: u32 = VIRTIO_BLK_T_WRITE_ZEROES + 1;
 
             // All strategies have the same weight, there is no reson currently to skew
             // the rations to increase the odds of a specific request type.
@@ -893,6 +936,7 @@ mod tests {
                 (1u32, std::sync::Arc::new(|| RequestType::In {})),
                 (1u32, std::sync::Arc::new(|| RequestType::Out {})),
                 (1u32, std::sync::Arc::new(|| RequestType::Discard {})),
+                (1u32, std::sync::Arc::new(|| RequestType::WriteZeroes {})),
                 (1u32, std::sync::Arc::new(|| RequestType::Flush {})),
                 (1u32, std::sync::Arc::new(|| RequestType::GetDeviceID {})),
                 (
@@ -916,6 +960,7 @@ mod tests {
                 RequestType::In => VIRTIO_BLK_T_IN,
                 RequestType::Out => VIRTIO_BLK_T_OUT,
                 RequestType::Discard => VIRTIO_BLK_T_DISCARD,
+                RequestType::WriteZeroes => VIRTIO_BLK_T_WRITE_ZEROES,
                 RequestType::Flush => VIRTIO_BLK_T_FLUSH,
                 RequestType::GetDeviceID => VIRTIO_BLK_T_GET_ID,
                 RequestType::Unsupported(id) => id,
@@ -927,7 +972,7 @@ mod tests {
     fn request_type_flags(request_type: RequestType) -> u16 {
         match request_type {
             RequestType::In => VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
-            RequestType::Out | RequestType::Discard => VIRTQ_DESC_F_NEXT,
+            RequestType::Out | RequestType::Discard | RequestType::WriteZeroes => VIRTQ_DESC_F_NEXT,
             RequestType::Flush => VIRTQ_DESC_F_NEXT,
             RequestType::GetDeviceID => VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
             RequestType::Unsupported(_) => VIRTQ_DESC_F_NEXT,
@@ -1012,7 +1057,7 @@ mod tests {
 
         // Make sure that data_len is a multiple of 512
         // and that 512 <= data_len <= (4096 + 512).
-        let valid_data_len = if request_type == RequestType::Discard {
+        let valid_data_len = if request_type.has_range() {
             DISCARD_RANGE_SIZE
         } else {
             ((data_len & 4096) | (SECTOR_SIZE - 1)) + 1
@@ -1045,7 +1090,7 @@ mod tests {
                 2,
             );
 
-            if request.r#type == RequestType::Discard {
+            if request.r#type.has_range() {
                 let discard_sector = sector % NUM_DISK_SECTORS;
                 mem.write_obj(
                     DiscardWriteZeroes {
@@ -1097,7 +1142,7 @@ mod tests {
         if *coins.next().unwrap() {
             match request.r#type {
                 // Readonly buffer is writable.
-                RequestType::Out | RequestType::Discard => {
+                RequestType::Out | RequestType::Discard | RequestType::WriteZeroes => {
                     data_desc_flags.set(data_desc_flags.get() | VIRTQ_DESC_F_WRITE);
                     return (Err(VirtioBlockError::UnexpectedWriteOnlyDescriptor), mem, q);
                 }
@@ -1121,7 +1166,7 @@ mod tests {
                         .set(valid_data_len + (data_len % 511) + 1);
                     return (Err(VirtioBlockError::InvalidDataLength), mem, q);
                 }
-                RequestType::Discard => {
+                RequestType::Discard | RequestType::WriteZeroes => {
                     // data_len is not a multiple of discard range size.
                     chain.data_desc.len.set(valid_data_len + 1);
                     return (Err(VirtioBlockError::InvalidDataLength), mem, q);
@@ -1146,7 +1191,7 @@ mod tests {
                     chain.set_header(request_header);
                     return (Err(VirtioBlockError::InvalidOffset), mem, q);
                 }
-                RequestType::Discard => {
+                RequestType::Discard | RequestType::WriteZeroes => {
                     mem.write_obj(
                         DiscardWriteZeroes {
                             sector: NUM_DISK_SECTORS,

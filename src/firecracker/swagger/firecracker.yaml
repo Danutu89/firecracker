@@ -1481,7 +1481,23 @@ definitions:
         description:
           Enables virtio-blk discard support. When enabled, the guest can issue
           discard/TRIM requests for this drive. Only supported for writable
-          virtio-block devices using the Sync IO engine.
+          virtio-block devices.
+          This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
+        default: false
+      write_zeroes:
+        type: boolean
+        description:
+          Enables virtio-blk write-zeroes support. When enabled, a guest that
+          zeroes a range deallocates it in the backing file instead of writing
+          it. Only supported for writable virtio-block devices.
+          This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
+        default: false
+      direct_io:
+        type: boolean
+        description:
+          Opens the backing file with O_DIRECT, past the host page cache. The
+          guest gets a blk_size that the file accepts; a configured blk_size
+          that is too small is refused. Only supported for Raw images.
           This field is optional for virtio-block config and should be omitted for vhost-user-block configuration.
         default: false
       num_queues:

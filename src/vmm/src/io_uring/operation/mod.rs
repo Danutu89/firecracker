@@ -14,6 +14,9 @@ pub(crate) use sqe::Sqe;
 
 use crate::io_uring::generated::{io_uring_op, io_uring_sqe, io_uring_sqe_flags_bit};
 
+/// The one mode that Firecracker calls `fallocate` with, and the one its seccomp filters allow.
+pub const PUNCH_HOLE_KEEP_SIZE: libc::c_int = 0x02 | 0x01;
+
 /// The index of a registered fd.
 pub type FixedFd = u32;
 
@@ -29,6 +32,8 @@ pub enum OpCode {
     Write = io_uring_op::IORING_OP_WRITE as u8,
     /// Fsync operation.
     Fsync = io_uring_op::IORING_OP_FSYNC as u8,
+    /// Fallocate operation.
+    Fallocate = io_uring_op::IORING_OP_FALLOCATE as u8,
 }
 
 // Useful for outputting errors.
@@ -38,6 +43,7 @@ impl From<OpCode> for &'static str {
             OpCode::Read => "read",
             OpCode::Write => "write",
             OpCode::Fsync => "fsync",
+            OpCode::Fallocate => "fallocate",
         }
     }
 }
@@ -109,6 +115,21 @@ impl<T: Debug> Operation<T> {
             len: None,
             flags: 0,
             offset: None,
+            user_data,
+        }
+    }
+
+    /// Construct an operation that deallocates `len` bytes at `offset`, which read as zeros from
+    /// then on. The size of the file does not change.
+    pub fn punch_hole(fd: FixedFd, len: u32, offset: u64, user_data: T) -> Self {
+        Self {
+            fd,
+            opcode: OpCode::Fallocate,
+            // The kernel takes the length from `addr` and the mode from `len`.
+            addr: Some(len as usize),
+            len: Some(PUNCH_HOLE_KEEP_SIZE.cast_unsigned()),
+            flags: 0,
+            offset: Some(offset),
             user_data,
         }
     }

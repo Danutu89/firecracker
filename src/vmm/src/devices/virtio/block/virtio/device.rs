@@ -14,7 +14,7 @@ use std::num::NonZeroU16;
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::os::linux::fs::MetadataExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vm_memory::ByteValued;
@@ -34,7 +34,7 @@ use crate::devices::virtio::block::virtio::metrics::{BlockDeviceMetrics, METRICS
 use crate::devices::virtio::device::{ActiveState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ,
-    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_TOPOLOGY, VIRTIO_BLK_ID_BYTES,
+    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_TOPOLOGY, VIRTIO_BLK_F_WRITE_ZEROES, VIRTIO_BLK_ID_BYTES,
 };
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
@@ -59,26 +59,95 @@ pub enum FileEngineType {
     Sync,
 }
 
+/// How a drive uses its backing file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskOptions {
+    /// Open the file with `O_DIRECT`.
+    pub direct_io: bool,
+    /// Punch holes into the file, for discard or write-zeroes requests.
+    pub punch_holes: bool,
+}
+
 /// Helper object for setting up all `Block` fields derived from its backing file.
 #[derive(Debug)]
 pub struct DiskProperties {
     pub file_engine: FileEngine,
     /// Set while another process may still be filling the file.
     pub arrival: Option<Arrival>,
+    options: DiskOptions,
+    /// What the offset and the length of a request have to be a multiple of.
+    alignment: u32,
     pub nsectors: u64,
     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
 }
 
 impl DiskProperties {
     // Helper function that opens the file with the proper access permissions
-    fn open_file(disk_image_path: &str, is_disk_read_only: bool) -> Result<File, VirtioBlockError> {
+    fn open_file(
+        disk_image_path: &str,
+        is_disk_read_only: bool,
+        direct_io: bool,
+    ) -> Result<File, VirtioBlockError> {
         let file = OpenOptions::new()
             .read(true)
             .write(!is_disk_read_only)
+            .custom_flags(if direct_io { libc::O_DIRECT } else { 0 })
             .open(PathBuf::from(&disk_image_path))
             .map_err(|x| VirtioBlockError::BackingFile(x, disk_image_path.to_string()))?;
-        Self::without_readahead(&file);
+        if !direct_io {
+            Self::without_readahead(&file);
+        }
         Ok(file)
+    }
+
+    /// The smallest offset and length that the file takes with `O_DIRECT`: the logical block size
+    /// of the device below it. An empty file, such as a placeholder, tells nothing and gets the
+    /// smallest one.
+    ///
+    /// A read finds out without a system call that the seccomp filters do not have.
+    fn direct_io_alignment(file: &File) -> Result<u32, std::io::Error> {
+        const LARGEST: usize = 4096;
+        let mut buffer = vec![0u8; 2 * LARGEST];
+        let aligned = buffer.as_ptr().align_offset(LARGEST);
+        for alignment in [SECTOR_SIZE, 4096] {
+            let into = &mut buffer[aligned..][..alignment as usize];
+            match file.read_at(into, 0) {
+                Ok(_) => return Ok(alignment),
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::other(
+            "the file takes no direct I/O in blocks of 512 or 4096 bytes",
+        ))
+    }
+
+    fn alignment_of(
+        file: &File,
+        disk_image_path: &str,
+        options: DiskOptions,
+    ) -> Result<u32, VirtioBlockError> {
+        if !options.direct_io {
+            return Ok(1);
+        }
+        Self::direct_io_alignment(file)
+            .map_err(|err| VirtioBlockError::BackingFile(err, disk_image_path.to_string()))
+    }
+
+    /// Refuses a file whose direct I/O needs larger blocks than the guest was told to use.
+    pub fn check_block_size(
+        &self,
+        disk_image_path: &str,
+        blk_size: u32,
+    ) -> Result<(), VirtioBlockError> {
+        if blk_size.is_multiple_of(self.alignment) {
+            return Ok(());
+        }
+        Err(VirtioBlockError::DirectIoBlockSize(
+            disk_image_path.to_string(),
+            self.alignment,
+            blk_size,
+        ))
     }
 
     /// Turn off the host's readahead for a drive's backing file. The guest kernel reads ahead in
@@ -123,9 +192,13 @@ impl DiskProperties {
         is_disk_read_only: bool,
         file_engine_type: FileEngineType,
         image_format: DiskImageFormat,
+        options: DiskOptions,
     ) -> Result<(FileEngine, u64), VirtioBlockError> {
         match image_format {
             DiskImageFormat::Vmdk => {
+                if options.direct_io {
+                    return Err(VirtioBlockError::DirectIoRawOnly);
+                }
                 if !is_disk_read_only {
                     return Err(VirtioBlockError::FileEngine(block_io::BlockIoError::Vmdk(
                         block_io::VmdkIoError::RequiresReadOnly,
@@ -146,8 +219,9 @@ impl DiskProperties {
             }
             DiskImageFormat::Raw => {
                 let disk_size = Self::file_size(disk_image_path, &mut disk_image)?;
-                let engine = FileEngine::from_file(disk_image, file_engine_type)
-                    .map_err(VirtioBlockError::FileEngine)?;
+                let engine =
+                    FileEngine::from_file(disk_image, file_engine_type, options.punch_holes)
+                        .map_err(VirtioBlockError::FileEngine)?;
                 Ok((engine, disk_size))
             }
         }
@@ -166,8 +240,10 @@ impl DiskProperties {
         is_disk_read_only: bool,
         file_engine_type: FileEngineType,
         image_format: DiskImageFormat,
+        options: DiskOptions,
     ) -> Result<Self, VirtioBlockError> {
-        let disk_image = Self::open_file(disk_image_path, is_disk_read_only)?;
+        let disk_image = Self::open_file(disk_image_path, is_disk_read_only, options.direct_io)?;
+        let alignment = Self::alignment_of(&disk_image, disk_image_path, options)?;
         let image_id = Self::build_disk_image_id(&disk_image);
         let arrival = Self::arrival_of(disk_image_path)?;
         let (file_engine, disk_size) = Self::from_disk_image(
@@ -176,11 +252,14 @@ impl DiskProperties {
             is_disk_read_only,
             file_engine_type,
             image_format,
+            options,
         )?;
 
         Ok(Self {
             file_engine,
             arrival,
+            options,
+            alignment,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
         })
@@ -192,7 +271,9 @@ impl DiskProperties {
         disk_image_path: String,
         is_disk_read_only: bool,
     ) -> Result<(), VirtioBlockError> {
-        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
+        let mut disk_image =
+            Self::open_file(&disk_image_path, is_disk_read_only, self.options.direct_io)?;
+        let alignment = Self::alignment_of(&disk_image, &disk_image_path, self.options)?;
         let image_id = Self::build_disk_image_id(&disk_image);
         // Before the engine changes, so that a bad table leaves the drive as it was.
         let arrival = Self::arrival_of(&disk_image_path)?;
@@ -215,12 +296,14 @@ impl DiskProperties {
                 is_disk_read_only,
                 self.file_engine_type(),
                 image_format,
+                self.options,
             )?;
             self.file_engine = file_engine;
             disk_size
         };
 
         self.arrival = arrival;
+        self.alignment = alignment;
         self.image_id = image_id;
         self.nsectors = disk_size >> SECTOR_SHIFT;
 
@@ -361,6 +444,10 @@ pub struct ConfigSpace {
     pub max_discard_sectors: u32,
     pub max_discard_seg: u32,
     pub discard_sector_alignment: u32,
+    pub max_write_zeroes_sectors: u32,
+    pub max_write_zeroes_seg: u32,
+    pub write_zeroes_may_unmap: u8,
+    pub unused1: [u8; 7],
 }
 
 impl Default for ConfigSpace {
@@ -383,6 +470,10 @@ impl Default for ConfigSpace {
             max_discard_sectors: MAX_DISCARD_SECTORS,
             max_discard_seg: 1,
             discard_sector_alignment: 1,
+            max_write_zeroes_sectors: MAX_DISCARD_SECTORS,
+            max_write_zeroes_seg: 1,
+            write_zeroes_may_unmap: 1,
+            unused1: [0; 7],
         }
     }
 }
@@ -416,6 +507,12 @@ pub struct VirtioBlockConfig {
     pub is_read_only: bool,
     /// If set to true, the device advertises discard support to the guest.
     pub discard: bool,
+    /// If set to true, the device advertises write-zeroes support to the guest.
+    #[serde(default)]
+    pub write_zeroes: bool,
+    /// If set to true, the backing file is opened with `O_DIRECT`.
+    #[serde(default)]
+    pub direct_io: bool,
     /// Number of queues, each processed on a dedicated worker thread.
     /// If unset, a single queue is processed on the VMM thread.
     pub num_queues: Option<NonZeroU16>,
@@ -436,6 +533,15 @@ pub struct VirtioBlockConfig {
     pub topology: Option<VirtioBlkTopology>,
 }
 
+impl VirtioBlockConfig {
+    pub(crate) fn disk_options(&self) -> DiskOptions {
+        DiskOptions {
+            direct_io: self.direct_io,
+            punch_holes: self.discard || self.write_zeroes,
+        }
+    }
+}
+
 impl TryFrom<&BlockDeviceConfig> for VirtioBlockConfig {
     type Error = VirtioBlockError;
 
@@ -450,6 +556,8 @@ impl TryFrom<&BlockDeviceConfig> for VirtioBlockConfig {
 
                 is_read_only: value.is_read_only.unwrap_or(false),
                 discard: value.discard.unwrap_or(false),
+                write_zeroes: value.write_zeroes.unwrap_or(false),
+                direct_io: value.direct_io.unwrap_or(false),
                 num_queues: value.num_queues,
                 path_on_host: path_on_host.clone(),
                 rate_limiter: value.rate_limiter,
@@ -475,6 +583,8 @@ impl From<VirtioBlockConfig> for BlockDeviceConfig {
 
             is_read_only: Some(value.is_read_only),
             discard: Some(value.discard),
+            write_zeroes: value.write_zeroes.then_some(true),
+            direct_io: value.direct_io.then_some(true),
             num_queues: value.num_queues,
             path_on_host: Some(value.path_on_host),
             rate_limiter: value.rate_limiter,
@@ -563,8 +673,8 @@ impl VirtioBlock {
             return Err(VirtioBlockError::DiscardReadOnlyUnsupported);
         }
 
-        if config.discard && config.file_engine_type == FileEngineType::Async {
-            return Err(VirtioBlockError::DiscardAsyncUnsupported);
+        if config.write_zeroes && config.is_read_only {
+            return Err(VirtioBlockError::WriteZeroesReadOnlyUnsupported);
         }
 
         let num_queues = config
@@ -581,6 +691,7 @@ impl VirtioBlock {
                     config.is_read_only,
                     config.file_engine_type,
                     config.image_format,
+                    config.disk_options(),
                 )?,
                 is_io_engine_throttled: false,
             });
@@ -608,6 +719,9 @@ impl VirtioBlock {
         }
         if config.discard {
             avail_features |= 1u64 << VIRTIO_BLK_F_DISCARD;
+        }
+        if config.write_zeroes {
+            avail_features |= 1u64 << VIRTIO_BLK_F_WRITE_ZEROES;
         }
 
         let mut config_space = ConfigSpace {
@@ -637,6 +751,14 @@ impl VirtioBlock {
                 config_space.topology = topology;
             }
         }
+
+        // Without a size from the user, the guest gets the blocks that direct I/O needs.
+        let disk = &resources[0].disk;
+        if config.blk_size.is_none() && config_space.blk_size < disk.alignment {
+            config_space.blk_size = disk.alignment;
+            config_space.discard_sector_alignment = disk.alignment / SECTOR_SIZE;
+        }
+        disk.check_block_size(&config.path_on_host, config_space.blk_size)?;
 
         config.blk_size = Some(config_space.blk_size);
         config.topology = Some(config_space.topology);
@@ -1022,6 +1144,8 @@ impl VirtioDevice for VirtioBlock {
                 rate_limiter: self.rate_limiter.clone(),
                 is_blocked,
                 discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
+                write_zeroes_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES)
+                    != 0,
                 active_state: ActiveState { mem, interrupt },
                 metrics: self.metrics.clone(),
             });
@@ -1038,6 +1162,9 @@ impl VirtioDevice for VirtioBlock {
                     rate_limiter: self.rate_limiter.clone(),
                     is_blocked: is_blocked.clone(),
                     discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
+                    write_zeroes_supported: self.acked_features
+                        & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES)
+                        != 0,
                     active_state: ActiveState {
                         mem: mem.clone(),
                         interrupt: interrupt.clone(),
@@ -1203,9 +1330,10 @@ mod tests {
     use crate::devices::virtio::block::virtio::io::format::vmdk::tests::create_test_vmdk;
     use crate::devices::virtio::block::virtio::request::*;
     use crate::devices::virtio::block::virtio::test_utils::{
-        RequestDescriptorChain, default_block, default_mq_block, default_threaded_block,
-        read_blk_req_descriptors, set_queue, set_rate_limiter, simulate_async_completion_event,
-        simulate_queue_and_async_completion_events, simulate_queue_event,
+        RequestDescriptorChain, default_block, default_config, default_mq_block,
+        default_threaded_block, read_blk_req_descriptors, set_queue, set_rate_limiter,
+        simulate_async_completion_event, simulate_queue_and_async_completion_events,
+        simulate_queue_event,
     };
     use crate::devices::virtio::block::virtio::{DEFAULT_BLOCK_NUM_QUEUES, IO_URING_NUM_ENTRIES};
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
@@ -1250,6 +1378,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
@@ -1271,6 +1401,8 @@ mod tests {
 
             is_read_only: None,
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: None,
             rate_limiter: None,
@@ -1292,6 +1424,8 @@ mod tests {
 
             is_read_only: Some(true),
             discard: None,
+            write_zeroes: None,
+            direct_io: None,
             num_queues: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
@@ -1337,7 +1471,7 @@ mod tests {
         unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         drop(f);
 
-        let disk = DiskProperties::open_file(path.to_str().unwrap(), true).unwrap();
+        let disk = DiskProperties::open_file(path.to_str().unwrap(), true, false).unwrap();
         let mut page = [0u8; 4096];
         disk.read_exact_at(&mut page, 0).unwrap();
         // SAFETY: a read-only shared mapping of the open file, unmapped below.
@@ -1375,6 +1509,7 @@ mod tests {
                 true,
                 engine,
                 DiskImageFormat::Raw,
+                DiskOptions::default(),
             )
             .unwrap();
 
@@ -1383,7 +1518,13 @@ mod tests {
             // Testing `backing_file.virtio_block_disk_image_id()` implies
             // duplicating that logic in tests, so skipping it.
 
-            let res = DiskProperties::new("invalid-disk-path", true, engine, DiskImageFormat::Raw);
+            let res = DiskProperties::new(
+                "invalid-disk-path",
+                true,
+                engine,
+                DiskImageFormat::Raw,
+                DiskOptions::default(),
+            );
             assert!(
                 matches!(res, Err(VirtioBlockError::BackingFile(_, _))),
                 "{:?}",
@@ -1398,20 +1539,38 @@ mod tests {
         let path = descriptor.to_string_lossy().into_owned();
 
         assert!(matches!(
-            DiskProperties::new(&path, false, FileEngineType::Sync, DiskImageFormat::Vmdk),
+            DiskProperties::new(
+                &path,
+                false,
+                FileEngineType::Sync,
+                DiskImageFormat::Vmdk,
+                DiskOptions::default()
+            ),
             Err(VirtioBlockError::FileEngine(block_io::BlockIoError::Vmdk(
                 block_io::VmdkIoError::RequiresReadOnly
             )))
         ));
         assert!(matches!(
-            DiskProperties::new(&path, true, FileEngineType::Async, DiskImageFormat::Vmdk),
+            DiskProperties::new(
+                &path,
+                true,
+                FileEngineType::Async,
+                DiskImageFormat::Vmdk,
+                DiskOptions::default()
+            ),
             Err(VirtioBlockError::FileEngine(block_io::BlockIoError::Vmdk(
                 block_io::VmdkIoError::AsyncNotSupported
             )))
         ));
 
-        let mut disk =
-            DiskProperties::new(&path, true, FileEngineType::Sync, DiskImageFormat::Vmdk).unwrap();
+        let mut disk = DiskProperties::new(
+            &path,
+            true,
+            FileEngineType::Sync,
+            DiskImageFormat::Vmdk,
+            DiskOptions::default(),
+        )
+        .unwrap();
         assert!(matches!(disk.file_engine, FileEngine::Vmdk(_)));
         assert_eq!(disk.nsectors, 2048);
 
@@ -1429,6 +1588,7 @@ mod tests {
             true,
             FileEngineType::Sync,
             DiskImageFormat::Vmdk,
+            DiskOptions::default(),
         )
         .unwrap();
         let original_image_id = disk.image_id;
@@ -1520,6 +1680,8 @@ mod tests {
             partuuid: None,
             is_read_only: false,
             discard: true,
+            write_zeroes: false,
+            direct_io: false,
             num_queues: None,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -1545,12 +1707,14 @@ mod tests {
         assert_eq!(block.config_space.discard_sector_alignment, 8);
 
         let async_config = VirtioBlockConfig {
-            drive_id: "discard_async_unsupported".to_string(),
+            drive_id: "discard_async".to_string(),
             path_on_host: path,
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
             discard: true,
+            write_zeroes: false,
+            direct_io: false,
             num_queues: None,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -1560,10 +1724,8 @@ mod tests {
             blk_size: None,
             topology: None,
         };
-        assert!(matches!(
-            VirtioBlock::new(async_config),
-            Err(VirtioBlockError::DiscardAsyncUnsupported)
-        ));
+        let block = VirtioBlock::new(async_config).unwrap();
+        assert_ne!(block.avail_features & (1u64 << VIRTIO_BLK_F_DISCARD), 0);
 
         let f = TempFile::new().unwrap();
         f.as_file().set_len(0x1000).unwrap();
@@ -1574,6 +1736,8 @@ mod tests {
             partuuid: None,
             is_read_only: true,
             discard: true,
+            write_zeroes: false,
+            direct_io: false,
             num_queues: None,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -1600,6 +1764,8 @@ mod tests {
             partuuid: None,
             is_read_only: false,
             discard: true,
+            write_zeroes: false,
+            direct_io: false,
             num_queues: None,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -1637,6 +1803,184 @@ mod tests {
                 .unwrap(),
             VIRTIO_BLK_S_UNSUPP
         );
+    }
+
+    /// A discard or write-zeroes request for one range of sectors, and the status it ends with.
+    fn range_status(
+        block: &mut VirtioBlock,
+        request_type: u32,
+        (sector, num_sectors, flags): (u64, u32, u32),
+    ) -> u32 {
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        set_queue(block, 0, vq.create_queue());
+        block.activate(mem.clone(), default_interrupt()).unwrap();
+        let chain = RequestDescriptorChain::new(&vq);
+        chain.set_header(RequestHeader::new(request_type, 0));
+        chain.data_desc.flags.set(VIRTQ_DESC_F_NEXT);
+        chain.data_desc.len.set(16);
+        let range_addr = GuestAddress(chain.data_desc.addr.get());
+        mem.write_obj(sector, range_addr).unwrap();
+        mem.write_obj([num_sectors, flags], range_addr.unchecked_add(8))
+            .unwrap();
+        let status_addr = GuestAddress(chain.status_desc.addr.get());
+        mem.write_obj(u8::MAX, status_addr).unwrap();
+
+        simulate_queue_and_async_completion_events(block, true);
+        assert_eq!(vq.used.idx.get(), 1);
+        let status = u32::from(mem.read_obj::<u8>(status_addr).unwrap());
+        block.reset();
+        status
+    }
+
+    #[test]
+    fn test_discard_and_write_zeroes_punch_holes() {
+        use std::os::unix::fs::FileExt;
+
+        const FEATURES: u64 = 1 << VIRTIO_BLK_F_DISCARD | 1 << VIRTIO_BLK_F_WRITE_ZEROES;
+        let file = TempFile::new_in(&std::env::current_dir().unwrap()).unwrap();
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            for (request_type, flags) in [
+                (VIRTIO_BLK_T_DISCARD, 0),
+                (VIRTIO_BLK_T_WRITE_ZEROES, 0),
+                (
+                    VIRTIO_BLK_T_WRITE_ZEROES,
+                    VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP,
+                ),
+            ] {
+                file.as_file().write_all_at(&[0x5a; 0x4000], 0).unwrap();
+                file.as_file().sync_all().unwrap();
+                let blocks = file.as_file().metadata().unwrap().st_blocks();
+                let mut block = VirtioBlock::new(VirtioBlockConfig {
+                    discard: true,
+                    write_zeroes: true,
+                    ..default_config(file.as_path().to_str().unwrap().to_string(), engine)
+                })
+                .unwrap();
+                assert_eq!(block.avail_features & FEATURES, FEATURES);
+                let range = (8, 8, flags);
+
+                // Not without the guest having taken the feature.
+                assert_eq!(
+                    range_status(&mut block, request_type, range),
+                    VIRTIO_BLK_S_UNSUPP
+                );
+                block.set_acked_features(block.avail_features);
+                assert_eq!(
+                    range_status(&mut block, request_type, range),
+                    VIRTIO_BLK_S_OK
+                );
+
+                let mut data = [0; 0x4000];
+                file.as_file().read_exact_at(&mut data, 0).unwrap();
+                let mut expected = [0x5a; 0x4000];
+                expected[0x1000..0x2000].fill(0);
+                assert_eq!(data, expected);
+                file.as_file().sync_all().unwrap();
+                let metadata = file.as_file().metadata().unwrap();
+                assert_eq!(metadata.st_size(), 0x4000);
+                assert!(metadata.st_blocks() < blocks, "nothing was deallocated");
+            }
+        }
+    }
+
+    #[test]
+    fn test_write_zeroes_needs_a_writable_drive() {
+        let file = TempFile::new().unwrap();
+        let config = VirtioBlockConfig {
+            write_zeroes: true,
+            is_read_only: true,
+            ..default_config(
+                file.as_path().to_str().unwrap().to_string(),
+                FileEngineType::Sync,
+            )
+        };
+        assert!(matches!(
+            VirtioBlock::new(config),
+            Err(VirtioBlockError::WriteZeroesReadOnlyUnsupported)
+        ));
+    }
+
+    #[test]
+    fn test_direct_io() {
+        use std::os::unix::fs::FileExt;
+
+        let file = TempFile::new_in(&std::env::current_dir().unwrap()).unwrap();
+        file.as_file().write_all_at(&[0x5a; 0x4000], 0).unwrap();
+        let path = file.as_path().to_str().unwrap().to_string();
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let config = |blk_size| VirtioBlockConfig {
+                direct_io: true,
+                blk_size,
+                ..default_config(path.clone(), engine)
+            };
+            let mut block = VirtioBlock::new(config(None)).unwrap();
+            let opened = block.disk().file_engine.file().as_raw_fd();
+            // SAFETY: `opened` is a live descriptor and F_GETFL takes no argument.
+            let flags = unsafe { libc::fcntl(opened, libc::F_GETFL) };
+            assert_ne!(flags & libc::O_DIRECT, 0);
+            // The guest is told to use the blocks that the file needs.
+            let alignment = block.disk().alignment;
+            assert_eq!(block.config().blk_size, Some(alignment));
+
+            // A read and a write of one page each.
+            let mem = default_mem();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            for (request_type, flags) in [
+                (VIRTIO_BLK_T_IN, VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE),
+                (VIRTIO_BLK_T_OUT, VIRTQ_DESC_F_NEXT),
+            ] {
+                vq.used.idx.set(0);
+                set_queue(&mut block, 0, vq.create_queue());
+                block.activate(mem.clone(), default_interrupt()).unwrap();
+                let chain = RequestDescriptorChain::new(&vq);
+                chain.set_header(RequestHeader::new(request_type, 8));
+                chain.data_desc.flags.set(flags);
+                let data_addr = GuestAddress(chain.data_desc.addr.get());
+                if request_type == VIRTIO_BLK_T_OUT {
+                    mem.write_slice(&[0xa5; 0x1000], data_addr).unwrap();
+                }
+                simulate_queue_and_async_completion_events(&mut block, true);
+                let status_addr = GuestAddress(chain.status_desc.addr.get());
+                let status = mem.read_obj::<u8>(status_addr).unwrap();
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_OK);
+                let mut data = [0; 0x1000];
+                mem.read_slice(&mut data, data_addr).unwrap();
+                let expected = if request_type == VIRTIO_BLK_T_OUT {
+                    0xa5
+                } else {
+                    0x5a
+                };
+                assert_eq!(data, [expected; 0x1000]);
+                block.reset();
+            }
+            let mut written = [0; 0x1000];
+            file.as_file().read_exact_at(&mut written, 0x1000).unwrap();
+            assert_eq!(written, [0xa5; 0x1000]);
+            file.as_file().write_all_at(&[0x5a; 0x4000], 0).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_direct_io_refuses_smaller_blocks() {
+        let file = TempFile::new().unwrap();
+        let path = file.as_path().to_str().unwrap();
+        let mut disk = DiskProperties::new(
+            path,
+            false,
+            FileEngineType::Sync,
+            DiskImageFormat::Raw,
+            DiskOptions::default(),
+        )
+        .unwrap();
+        disk.check_block_size(path, 512).unwrap();
+        // As on a device with 4 KiB sectors.
+        disk.alignment = 4096;
+        disk.check_block_size(path, 4096).unwrap();
+        assert!(matches!(
+            disk.check_block_size(path, 512),
+            Err(VirtioBlockError::DirectIoBlockSize(_, 4096, 512))
+        ));
     }
 
     #[test]
@@ -1934,7 +2278,11 @@ mod tests {
                     table.read_exact_at(&mut state, 4).unwrap();
                 }
                 disk.write_all_at(&[7; 4096], 0).unwrap();
-                let state = if arrives { arrival::PRESENT } else { arrival::FAILED };
+                let state = if arrives {
+                    arrival::PRESENT
+                } else {
+                    arrival::FAILED
+                };
                 table.write_all_at(&state.to_ne_bytes(), 4).unwrap();
             });
             simulate_queue_event(&mut block, Some(true));

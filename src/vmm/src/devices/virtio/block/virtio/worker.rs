@@ -32,6 +32,7 @@ pub(crate) struct BlockWorker {
     pub(crate) rate_limiter: Arc<Mutex<RateLimiter>>,
     pub(crate) is_blocked: Arc<AtomicBool>,
     pub(crate) discard_supported: bool,
+    pub(crate) write_zeroes_supported: bool,
     pub(crate) metrics: Arc<BlockDeviceMetrics>,
 }
 
@@ -159,6 +160,7 @@ impl BlockWorker {
                             &self.active_state.mem,
                             &self.metrics,
                             self.discard_supported,
+                            self.write_zeroes_supported,
                         )
                     }
                     Err(err) => {
@@ -777,6 +779,7 @@ mod tests {
             rate_limiter: block.rate_limiter.clone(),
             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
             discard_supported: false,
+            write_zeroes_supported: false,
             metrics: block.metrics.clone(),
         };
         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();
@@ -826,6 +829,7 @@ mod tests {
             rate_limiter: block.rate_limiter.clone(),
             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
             discard_supported: false,
+            write_zeroes_supported: false,
             metrics: block.metrics.clone(),
         };
         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();

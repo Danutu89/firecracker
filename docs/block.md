@@ -331,6 +331,36 @@ These values can be converted to the `topology` options:
 > the automatic deduction of these values from the kernel is not performed. This
 > is done to remove ambiguity when these options are configured.
 
+## Direct I/O
+
+The optional `direct_io` field opens the backing file with `O_DIRECT`, so the
+data does not pass through the host page cache and does not take host memory a
+second time. It is `false` by default, works with both IO engines, and only for
+`Raw` images.
+
+```json
+"io_engine": "Async",
+"direct_io": true
+```
+
+- The guest must use blocks that the file accepts. Firecracker finds out whether
+  that is 512 or 4096 bytes, and advertises it as the `blk_size` if none is
+  configured. A configured `blk_size` that is too small is refused.
+- For a drive that will later be pointed at another file with a `PATCH`, set
+  `blk_size` to 4096: the block size stays the one from the start, and a file
+  that needs larger blocks is refused.
+- The configuration is refused if the filesystem has no direct I/O.
+- `direct_io` says nothing about durability. `cache_type` still decides whether
+  the guest can flush.
+
+> [!NOTE]
+>
+> A guest whose disk has 4096-byte blocks cannot mount a filesystem made with a
+> smaller block size, nor read a partition table made for 512-byte sectors.
+
+A snapshot keeps the setting. Snapshots of drives without `direct_io` are the
+same as before, in both directions.
+
 ## Updating a Drive at Runtime
 
 A `PATCH /drives/{drive_id}` request can change the `path_on_host` and/or
