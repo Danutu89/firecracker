@@ -73,7 +73,7 @@ jobs:
         if: matrix.arch == 'x86_64'
         run: |
           ls -l /dev/kvm /dev/net/tun
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="sudo -E"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="$GITHUB_WORKSPACE/tests/safepit/as-root.sh"
           # test_set_tsc expects an error that KVM only gives with TSC scaling, which a nested
           # host may not have.
           cargo test --locked --profile ci --target "$TARGET" --all --no-fail-fast -- \

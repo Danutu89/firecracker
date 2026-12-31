@@ -83,7 +83,7 @@ class MicroVm:
     def __init__(self, options, firecracker=None):
         MicroVm.count += 1
         self.firecracker = Path(firecracker or options.firecracker).resolve()
-        name = f"smoke{MicroVm.count}"
+        name = f"vm{MicroVm.count}"
         self.root = Path(options.dir) / self.firecracker.name / name / "root"
         self.log = Path(options.dir) / f"{name}.log"
         command = [options.jailer, "--id", name, "--exec-file", self.firecracker]
@@ -426,7 +426,8 @@ def main():
     options = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_NOFILE, (20000, 20000))
 
-    options.dir = tempfile.mkdtemp(prefix="smoke-", dir=os.getcwd())
+    # Short names: the path of a socket has at most 107 bytes.
+    options.dir = tempfile.mkdtemp(prefix="s", dir=os.getcwd())
     os.chmod(options.dir, 0o755)
     options.initrd = Path(options.dir) / "initrd"
     initramfs(options.init, options.initrd)
